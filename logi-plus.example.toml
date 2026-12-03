@@ -1,0 +1,10 @@
+# Example ONLY. Use capture on your own receiver while scrolling is normal.
+receiver_pid = 50504
+slot = 1
+baseline_mode = 0
+resolution = "captured"
+poll_ms = 1000
+timeout_ms = 350
+settle_ms = 250
+force_on_reconnect = true
+dry_run = true

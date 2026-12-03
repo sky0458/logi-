@@ -1,0 +1,41 @@
+name: Windows build and tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        run: rustup update stable --no-self-update
+      - name: Generate lockfile if absent
+        run: cargo +stable generate-lockfile
+      - name: Unit tests
+        run: cargo +stable test --locked --all-targets
+      - name: Build release
+        run: cargo +stable build --locked --release --target x86_64-pc-windows-msvc
+      - name: CLI smoke test
+        run: |
+          & .\target\x86_64-pc-windows-msvc\release\logi-plus.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package portable distribution
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/logi-plus.exe dist/
+          Copy-Item README.md,logi-plus.example.toml,Cargo.lock dist/
+          Get-FileHash dist/logi-plus.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logi-plus-windows-x64
+          path: dist/
+          if-no-files-found: error

@@ -1,0 +1,17 @@
+[package]
+name = "logi-plus"
+version = "0.1.0"
+edition = "2021"
+description = "Portable Logitech HID++ wheel recovery for Windows"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
