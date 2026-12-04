@@ -1,0 +1,181 @@
+use crate::{config::{self,Config}, device::{Candidate,Session}, logging::{now,Logger}, monitor::{Monitor,Phase}, platform, protocol::Result};
+use std::{path::PathBuf, sync::mpsc::{self,Receiver,Sender,RecvTimeoutError}, thread::{self,JoinHandle}, time::Duration};
+
+pub enum Command { Scan, Capture(Candidate), Recapture, Save(Config), Pause, Fix, Stop }
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub config: Option<Config>,
+    pub monitor: Monitor,
+    pub started: u64,
+    pub message: String,
+    pub startup_ok: Option<bool>,
+}
+pub enum Event {
+    State(Box<Snapshot>), Settings(Box<Config>, bool), Devices(Vec<Candidate>),
+    Message(String), Notice(String), Stopped,
+}
+pub struct Worker {
+    pub tx: Sender<Command>,
+    pub rx: Receiver<Event>,
+    join: Option<JoinHandle<()>>,
+}
+impl Worker {
+    pub fn start(path: PathBuf, console: bool, override_dry: bool) -> Result<Self> {
+        let (tx, commands)=mpsc::channel();
+        let (events,rx)=mpsc::channel();
+        let join=thread::Builder::new().name("logi-hid-worker".into())
+            .spawn(move || run(path,console,override_dry,commands,events)).map_err(|e|e.to_string())?;
+        Ok(Self { tx,rx,join:Some(join) })
+    }
+    pub fn stop(&mut self) {
+        let _=self.tx.send(Command::Stop);
+        if let Some(join)=self.join.take(){let _=join.join();}
+    }
+}
+impl Drop for Worker { fn drop(&mut self){self.stop();} }
+
+struct Runtime {
+    path: PathBuf, session: Session, config: Option<Config>, state: Monitor,
+    log: Logger, events: Sender<Event>, started: u64, message: String,
+    override_dry: bool, last_notice: u64, last_log_error: bool, startup_ok: Option<bool>,
+}
+impl Runtime {
+    fn emit(&self, event: Event) { let _=self.events.send(event); }
+    fn snapshot(&self) { self.emit(Event::State(Box::new(Snapshot{
+        config:self.config.clone(),monitor:self.state.clone(),started:self.started,
+        message:self.message.clone(),startup_ok:self.startup_ok }))); }
+    fn log(&mut self, level:&str, message:&str) {
+        match self.log.write(self.config.as_ref(),level,message) {
+            Ok(())=>self.last_log_error=false,
+            Err(e)=>{if !self.last_log_error {self.message=format!("Log write failed: {e}");self.emit(Event::Message(self.message.clone()));}
+                self.last_log_error=true;}
+        }
+    }
+    fn error(&mut self,e:String) {self.message=e.clone();self.log("WARN",&e);self.emit(Event::Message(e));}
+    fn notify(&mut self,message:String) {
+        if now().saturating_sub(self.last_notice)>=60 {self.last_notice=now();self.emit(Event::Notice(message));}
+    }
+    fn scan(&mut self) {
+        self.state.online=false;
+        self.state.current=None;
+        self.state.phase=Phase::Initializing;
+        self.message="Scanning Logitech receivers (read only)...".into();self.snapshot();
+        match self.session.scan(false) {
+            Ok(devices)=>{
+                self.message=format!("Found {} supported device(s). Confirm normal scrolling before capture.",devices.len());
+                self.log("INFO",&self.message.clone()); self.emit(Event::Devices(devices));
+            }
+            Err(e)=>self.error(e),
+        }
+        self.snapshot();
+    }
+    fn install(&mut self, c:Config, initial:bool, binding_change:bool) -> Result<()> {
+        c.validate()?;
+        if !binding_change && self.config.as_ref().is_some_and(|old| !old.same_binding(&c)) {
+            return Err("Use confirmed capture to change the device or baseline".into());
+        }
+        let old_start=self.config.as_ref().is_some_and(|old|old.auto_start);
+        let changed=c.auto_start!=old_start || (c.auto_start && self.startup_ok!=Some(true));
+        if changed {platform::set_autostart(c.auto_start)?;}
+        if let Err(e)=config::save(&self.path,&c) {
+            if changed {let _=platform::set_autostart(old_start);}
+            return Err(e);
+        }
+        self.startup_ok=platform::autostart_status().ok();
+        let reset=binding_change || self.config.as_ref().is_some_and(|old|!old.auto_repair_enabled && c.auto_repair_enabled);
+        self.config=Some(c.clone());
+        if reset {self.session.reset();self.state.online=false;self.state.current=None;self.state.failures=0;}
+        if !c.auto_repair_enabled {self.state.phase=Phase::Paused;}
+        self.message="Configuration saved".into();self.log("INFO","Configuration saved");
+        self.emit(Event::Settings(Box::new(c),initial));self.snapshot();
+        Ok(())
+    }
+    fn capture(&mut self,target:Config) -> Result<()> {
+        let candidate=self.session.capture(&target)?;
+        let mut c=self.config.clone().unwrap_or_else(||candidate.config());
+        c.receiver_pid=candidate.pid;c.slot=candidate.slot;c.receiver_serial=candidate.serial;
+        c.baseline_mode=candidate.mode;c.resolution="captured".into();
+        c.hid_version=candidate.version.map(|(a,b)|format!("{a}.{b}"));
+        if self.config.is_none() && self.path.exists() {
+            let backup=self.path.with_extension("toml.invalid.bak");
+            if backup.exists(){return Err("Invalid config backup already exists; move it before replacing config".into());}
+            std::fs::copy(&self.path,backup).map_err(|e|e.to_string())?;
+        }
+        self.install(c,false,true)?;
+        self.log("INFO","Confirmed normal wheel state captured");
+        Ok(())
+    }
+    fn probe(&mut self,manual:bool) {
+        let Some(c)=self.config.clone() else {return;};
+        if !c.auto_repair_enabled && !manual {self.state.phase=Phase::Paused;self.snapshot();return;}
+        let reconnect=!self.state.online;
+        if manual || reconnect {self.state.phase=Phase::Repairing;self.snapshot();}
+        let dry=self.override_dry||c.dry_run;
+        match self.session.probe(&c,reconnect,manual,dry) {
+            Ok(o)=>{
+                if reconnect {self.log("INFO","Device reachable");}
+                self.state.success(o.current,o.applied,now());
+                if o.applied {
+                    self.message=format!("Restored and verified: mode {} -> {}",o.previous,o.desired);
+                    self.log("INFO",&self.message.clone());
+                    if c.notify_success {self.notify(self.message.clone());}
+                } else if o.would_write && (manual||reconnect) {
+                    self.message=format!("Dry run: would restore {} -> {}",o.previous,o.desired);
+                    self.log("INFO",&self.message.clone());
+                } else if manual {self.message="No write needed".into();}
+                if !c.auto_repair_enabled {self.state.phase=Phase::Paused;}
+            }
+            Err(e)=>{
+                let changed=self.state.last_error.as_deref()!=Some(&e.message);
+                self.state.failure(e.message.clone(),e.attempted,&c);
+                self.message=e.message;
+                if changed||e.attempted {self.log("WARN",&self.message.clone());}
+                if c.notify_failure && self.state.phase==Phase::Degraded {self.notify(self.message.clone());}
+                if !c.auto_repair_enabled {self.state.phase=Phase::Paused;}
+            }
+        }
+        self.snapshot();
+    }
+}
+fn run(path:PathBuf,console:bool,override_dry:bool,commands:Receiver<Command>,events:Sender<Event>) {
+    let dir=path.parent().unwrap_or_else(||std::path::Path::new(".")).join("logs");
+    let mut r=Runtime {path,session:Session::new(),config:None,state:Monitor::new(),
+        log:Logger::new(dir,console),events,started:now(),message:"Starting".into(),
+        override_dry,last_notice:0,last_log_error:false,startup_ok:None};
+    if r.path.exists() {
+        match config::load(&r.path) {
+            Ok(c)=>{
+                r.startup_ok=platform::autostart_status().ok();
+                r.config=Some(c.clone());
+                r.emit(Event::Settings(Box::new(c),true));
+                r.log("INFO","Logi+ started");
+                if r.config.as_ref().is_some_and(|c|c.auto_start) && r.startup_ok!=Some(true) {
+                    r.error("Startup entry missing or points to a different EXE. Save settings to repair it.".into());
+                }
+            }
+            Err(e)=>r.error(format!("Invalid configuration: {e}")),
+        }
+    }
+    if r.config.is_none(){r.scan();}else{r.probe(false);}
+    loop {
+        let wait=r.config.as_ref().map(|c|r.state.delay(c)).unwrap_or(Duration::from_secs(60));
+        let command=match commands.recv_timeout(wait) {
+            Ok(c)=>c,
+            Err(RecvTimeoutError::Timeout)=>{r.probe(false);continue;}
+            Err(RecvTimeoutError::Disconnected)=>break,
+        };
+        let result=match command {
+            Command::Stop=>break,
+            Command::Scan=>{r.scan();Ok(())}
+            Command::Capture(target)=>r.capture(target.config()),
+            Command::Recapture=>match r.config.clone(){Some(c)=>r.capture(c),None=>Err("No bound device".into())},
+            Command::Save(c)=>if r.config.is_none(){Err("Capture a normal state first".into())}else{r.install(c,false,false)},
+            Command::Pause=>match r.config.clone(){Some(mut c)=>{c.auto_repair_enabled=!c.auto_repair_enabled;r.install(c,false,false)},None=>Err("No bound device".into())},
+            Command::Fix=>{r.probe(true);Ok(())}
+        };
+        if let Err(e)=result {r.error(e);}
+        r.snapshot();
+    }
+    r.log("INFO","Logi+ stopped");
+    r.emit(Event::Stopped);
+}
