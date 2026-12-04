@@ -3,39 +3,71 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   windows-x64:
     runs-on: windows-latest
     timeout-minutes: 20
     env:
-      CARGO_TERM_COLOR: always
+      CARGO_TERM_COLOR: never
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust stable
-        run: rustup update stable --no-self-update
+        run: |
+          rustup update stable --no-self-update
+          rustup component add rustfmt clippy --toolchain stable
       - name: Generate lockfile if absent
-        run: cargo +stable generate-lockfile
+        run: |
+          if (!(Test-Path Cargo.lock)) { cargo +stable generate-lockfile }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'LOGI_LOCKFILE_BEGIN'
+          Get-Content Cargo.lock
+          Write-Output 'LOGI_LOCKFILE_END'
+      - name: Format check
+        id: fmt
+        continue-on-error: true
+        run: cargo +stable fmt --all -- --check
+      - name: Lint
+        id: lint
+        continue-on-error: true
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         run: cargo +stable test --locked --all-targets
       - name: Build release
         run: cargo +stable build --locked --release --target x86_64-pc-windows-msvc
-      - name: CLI smoke test
+      - name: CLI and GUI smoke tests
         run: |
-          & .\target\x86_64-pc-windows-msvc\release\logi-plus.exe --help
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/logi-plus.exe
+          $p = Start-Process $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput cli.txt
+          if ($p.ExitCode -ne 0 -or !(Select-String -Path cli.txt -Pattern 'Logi\+ 0.2.0')) { throw 'CLI version output failed' }
+          $p = Start-Process $exe -ArgumentList '--gui-smoke' -PassThru
+          if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'GUI smoke timed out' }
+          if ($p.ExitCode -ne 0) { throw 'GUI smoke failed' }
       - name: Package portable distribution
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/logi-plus.exe dist/
-          Copy-Item README.md,logi-plus.example.toml,Cargo.lock dist/
+          Copy-Item README.md,CHANGELOG.md,logi-plus.example.toml,Cargo.lock dist/
           Get-FileHash dist/logi-plus.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+          $dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
+          if ($dumpbin) { & $dumpbin.FullName /dependents dist/logi-plus.exe | Out-File dist/dependencies.txt }
       - uses: actions/upload-artifact@v4
         with:
           name: logi-plus-windows-x64
           path: dist/
           if-no-files-found: error
+      - name: Formatting remediation output (CI bootstrap)
+        if: always() && steps.fmt.outcome == 'failure'
+        run: |
+          cargo +stable fmt --all
+          Get-ChildItem src -Filter *.rs -Recurse | ForEach-Object {
+            $relative = $_.FullName.Substring((Get-Location).Path.Length + 1).Replace('\','/')
+            $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName))
+            Write-Output "LOGI_FMT $relative $encoded"
+          }
+      - name: Enforce quality gates
+        if: always()
+        run: |
+          if ('${{ steps.fmt.outcome }}' -ne 'success' -or '${{ steps.lint.outcome }}' -ne 'success') { throw 'Formatting or lint gate failed' }

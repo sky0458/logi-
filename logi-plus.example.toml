@@ -1,5 +1,5 @@
-# Example ONLY. Use capture on your own receiver while scrolling is normal.
-receiver_pid = 50504
+# Example only: use GUI capture or CLI capture for your actual device.
+receiver_pid = 50475
 slot = 1
 baseline_mode = 0
 resolution = "captured"
@@ -8,3 +8,15 @@ timeout_ms = 350
 settle_ms = 250
 force_on_reconnect = true
 dry_run = true
+reconnect_retry_count = 3
+reconnect_retry_interval_ms = 500
+offline_poll_ms = 1500
+auto_repair_enabled = true
+start_minimized = true
+auto_start = false
+log_enabled = true
+log_level = "INFO"
+log_max_size_mb = 5
+log_max_files = 3
+notify_failure = false
+notify_success = false

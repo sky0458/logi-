@@ -1,0 +1,13 @@
+# Changelog
+
+## 0.2.0 — development candidate
+
+- Native Win32 tray and control panel with device discovery, confirmed capture and tuning controls.
+- Single background HID owner with persistent handles, reconnect recovery, bounded retry/backoff and session counters.
+- Current-user startup, single session instance, portable TOML migration with backup, bounded logs, opt-in notifications.
+- Existing HID++ 0x2121 and Unifying short/long transport retained.
+- CLI commands retained; GUI is now the default. Status reports worker presence.
+- Windows CI tests and portable artifacts; physical device acceptance remains required.
+
+## 0.1.1
+- Unifying short/long HID++ transport and diagnostics. Verified by user with C52B through USB hub.
