@@ -1,287 +1,797 @@
-use crate::{config::Config, device::Candidate, logging::now, platform::{self,wide}, protocol::Result,
-    worker::{Command,Event,Snapshot,Worker}};
-use std::{cell::RefCell, path::PathBuf, ptr::{null,null_mut}};
-use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM, POINT},
-    Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, COLOR_WINDOW},
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Shell::{Shell_NotifyIconW, ShellExecuteW, NOTIFYICONDATAW, NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO, NIM_ADD, NIM_MODIFY, NIM_DELETE, NIIF_INFO},
-        WindowsAndMessaging::*},
+use crate::{
+    config::Config,
+    device::Candidate,
+    logging::now,
+    platform::{self, wide},
+    protocol::Result,
+    worker::{Command, Event, Snapshot, Worker},
 };
-const TRAY_MSG:u32=WM_APP+1;
-const TIMER:usize=1;
-const SCAN:u16=10;
-const CAPTURE:u16=11;
-const RECAPTURE:u16=12;
-const FIX:u16=13;
-const PAUSE:u16=14;
-const SAVE:u16=15;
-const RESET:u16=16;
-const LOGS:u16=17;
-const EXIT:u16=18;
-const SHOW:u16=19;
-const ABOUT:u16=20;
-const STARTUP:u16=21;
-const FIELDS:[&str;10]=["Resolution (captured/low/high)","Poll (ms)","Timeout (ms)","Reconnect settle (ms)","Retry count","Retry interval (ms)","Offline poll (ms)","Log level","Log size (MB)","Log files"];
-const CHECKS:[&str;8]=["Auto repair","Force on reconnect","Dry run (no writes)","Start minimized","Start with Windows","Enable logs","Notify failure","Notify success"];
+use std::{cell::RefCell, path::PathBuf, ptr::null};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{
+            ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+            NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+const TRAY_MSG: u32 = WM_APP + 1;
+const TIMER: usize = 1;
+const SCAN: u16 = 10;
+const CAPTURE: u16 = 11;
+const RECAPTURE: u16 = 12;
+const FIX: u16 = 13;
+const PAUSE: u16 = 14;
+const SAVE: u16 = 15;
+const RESET: u16 = 16;
+const LOGS: u16 = 17;
+const EXIT: u16 = 18;
+const SHOW: u16 = 19;
+const ABOUT: u16 = 20;
+const STARTUP: u16 = 21;
+const FIELDS: [&str; 10] = [
+    "Resolution (captured/low/high)",
+    "Poll (ms)",
+    "Timeout (ms)",
+    "Reconnect settle (ms)",
+    "Retry count",
+    "Retry interval (ms)",
+    "Offline poll (ms)",
+    "Log level",
+    "Log size (MB)",
+    "Log files",
+];
+const CHECKS: [&str; 8] = [
+    "Auto repair",
+    "Force on reconnect",
+    "Dry run (no writes)",
+    "Start minimized",
+    "Start with Windows",
+    "Enable logs",
+    "Notify failure",
+    "Notify success",
+];
 
 struct Ui {
-    worker:Option<Worker>, path:PathBuf, hwnd:HWND, status:HWND, devices:HWND,
-    edits:Vec<HWND>, checks:Vec<HWND>, candidates:Vec<Candidate>, config:Option<Config>,
-    snapshot:Option<Snapshot>, message:String, tray:NOTIFYICONDATAW, has_tray:bool,
-    smoke:bool, settings_loaded:bool,
+    worker: Option<Worker>,
+    path: PathBuf,
+    hwnd: HWND,
+    status: HWND,
+    devices: HWND,
+    edits: Vec<HWND>,
+    checks: Vec<HWND>,
+    candidates: Vec<Candidate>,
+    config: Option<Config>,
+    snapshot: Option<Snapshot>,
+    message: String,
+    tray: NOTIFYICONDATAW,
+    has_tray: bool,
+    smoke: bool,
+    settings_loaded: bool,
 }
 thread_local! { static UI:RefCell<Option<Ui>>=const { RefCell::new(None) }; }
 
-fn text(hwnd:HWND,s:&str) {unsafe{SetWindowTextW(hwnd,wide(s).as_ptr());}}
-fn read(hwnd:HWND)->String {
+fn text(hwnd: HWND, s: &str) {
     unsafe {
-        let len=GetWindowTextLengthW(hwnd).max(0).min(2048);
-        let mut buf=vec![0u16;len as usize+1];
-        let n=GetWindowTextW(hwnd,buf.as_mut_ptr(),buf.len() as i32);
+        SetWindowTextW(hwnd, wide(s).as_ptr());
+    }
+}
+fn read(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).clamp(0, 2048);
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 }
-fn checked(hwnd:HWND)->bool{unsafe{SendMessageW(hwnd,BM_GETCHECK,0,0)==1}}
-fn check(hwnd:HWND,value:bool){unsafe{SendMessageW(hwnd,BM_SETCHECK,usize::from(value),0);}}
-fn control(parent:HWND,class:&str,label:&str,style:u32,x:i32,y:i32,w:i32,h:i32,id:u16)->HWND {
+fn checked(hwnd: HWND) -> bool {
+    unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1 }
+}
+fn check(hwnd: HWND, value: bool) {
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, usize::from(value), 0);
+    }
+}
+// Mirrors Win32 child-window coordinates and control identifiers.
+#[allow(clippy::too_many_arguments)]
+fn control(
+    parent: HWND,
+    class: &str,
+    label: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: u16,
+) -> HWND {
     // Each UTF-16 buffer stays alive for the synchronous Win32 call.
     unsafe {
-        let handle=CreateWindowExW(0,wide(class).as_ptr(),wide(label).as_ptr(),
-            WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,id as isize,GetModuleHandleW(null()),null());
-        if handle!=0{SendMessageW(handle,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT) as usize,1);}
+        let handle = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            w,
+            h,
+            parent,
+            id as isize,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if handle != 0 {
+            SendMessageW(
+                handle,
+                WM_SETFONT,
+                GetStockObject(DEFAULT_GUI_FONT) as usize,
+                1,
+            );
+        }
         handle
     }
 }
-fn button(parent:HWND,label:&str,x:i32,y:i32,w:i32,id:u16){
-    control(parent,"BUTTON",label,WS_TABSTOP|BS_PUSHBUTTON as u32,x,y,w,29,id);
+fn button(parent: HWND, label: &str, x: i32, y: i32, w: i32, id: u16) {
+    control(
+        parent,
+        "BUTTON",
+        label,
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        x,
+        y,
+        w,
+        29,
+        id,
+    );
 }
-fn label(parent:HWND,s:&str,x:i32,y:i32,w:i32,h:i32)->HWND{control(parent,"STATIC",s,0,x,y,w,h,0)}
-fn confirm(hwnd:HWND,message:&str)->bool{
-    unsafe{MessageBoxW(hwnd,wide(message).as_ptr(),wide("Logi+ — confirmation").as_ptr(),MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)==IDYES}
+fn label(parent: HWND, s: &str, x: i32, y: i32, w: i32, h: i32) -> HWND {
+    control(parent, "STATIC", s, 0, x, y, w, h, 0)
 }
-fn age(t:Option<u64>)->String{t.map(|v|format!("{} s ago",now().saturating_sub(v))).unwrap_or_else(||"—".into())}
-fn show(hwnd:HWND){unsafe{ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);}}
-fn original_icon()->isize {
+fn confirm(hwnd: HWND, message: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(message).as_ptr(),
+            wide("Logi+ — confirmation").as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+fn age(t: Option<u64>) -> String {
+    t.map(|v| format!("{} s ago", now().saturating_sub(v)))
+        .unwrap_or_else(|| "—".into())
+}
+fn show(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+fn original_icon() -> isize {
     // Monochrome original mouse outline with a center wheel. Transparent exterior.
-    let rows:[u16;16]=[0,0x07e0,0x0ff0,0x1818,0x1188,0x1188,0x1818,0x1ff8,0x1008,0x1008,0x1008,0x1008,0x1818,0x0ff0,0x07e0,0];
-    let mut and=[0xffu8;32];let mut xor=[0u8;32];
-    for (i,row) in rows.iter().enumerate(){let b=row.to_be_bytes();xor[2*i]=b[0];xor[2*i+1]=b[1];and[2*i]=!b[0];and[2*i+1]=!b[1];}
-    unsafe{CreateIcon(GetModuleHandleW(null()),16,16,1,1,and.as_ptr(),xor.as_ptr())}
+    let rows: [u16; 16] = [
+        0, 0x07e0, 0x0ff0, 0x1818, 0x1188, 0x1188, 0x1818, 0x1ff8, 0x1008, 0x1008, 0x1008, 0x1008,
+        0x1818, 0x0ff0, 0x07e0, 0,
+    ];
+    let mut and = [0xffu8; 32];
+    let mut xor = [0u8; 32];
+    for (i, row) in rows.iter().enumerate() {
+        let b = row.to_be_bytes();
+        xor[2 * i] = b[0];
+        xor[2 * i + 1] = b[1];
+        and[2 * i] = !b[0];
+        and[2 * i + 1] = !b[1];
+    }
+    unsafe {
+        CreateIcon(
+            GetModuleHandleW(null()),
+            16,
+            16,
+            1,
+            1,
+            and.as_ptr(),
+            xor.as_ptr(),
+        )
+    }
 }
-fn copy_wide(target:&mut[u16],value:&str){
-    target.fill(0);let value=wide(value);let n=value.len().min(target.len().saturating_sub(1));target[..n].copy_from_slice(&value[..n]);
+fn copy_wide(target: &mut [u16], value: &str) {
+    target.fill(0);
+    let value = wide(value);
+    let n = value.len().min(target.len().saturating_sub(1));
+    target[..n].copy_from_slice(&value[..n]);
 }
 impl Ui {
-    fn send(&mut self,command:Command){
-        if self.worker.as_ref().is_some_and(|w|w.tx.send(command).is_err()){self.message="Worker unavailable".into();self.render();}
+    fn send(&mut self, command: Command) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.tx.send(command).is_err())
+        {
+            self.message = "Worker unavailable".into();
+            self.render();
+        }
     }
-    fn set_settings(&mut self,c:Config){
-        let values=[c.resolution.clone(),c.poll_ms.to_string(),c.timeout_ms.to_string(),c.settle_ms.to_string(),
-            c.reconnect_retry_count.to_string(),c.reconnect_retry_interval_ms.to_string(),c.offline_poll_ms.to_string(),
-            c.log_level.clone(),c.log_max_size_mb.to_string(),c.log_max_files.to_string()];
-        for (hwnd,value) in self.edits.iter().zip(values){text(*hwnd,&value);}
-        let flags=[c.auto_repair_enabled,c.force_on_reconnect,c.dry_run,c.start_minimized,c.auto_start,c.log_enabled,c.notify_failure,c.notify_success];
-        for (hwnd,value) in self.checks.iter().zip(flags){check(*hwnd,value);}
-        self.config=Some(c);
+    fn set_settings(&mut self, c: Config) {
+        let values = [
+            c.resolution.clone(),
+            c.poll_ms.to_string(),
+            c.timeout_ms.to_string(),
+            c.settle_ms.to_string(),
+            c.reconnect_retry_count.to_string(),
+            c.reconnect_retry_interval_ms.to_string(),
+            c.offline_poll_ms.to_string(),
+            c.log_level.clone(),
+            c.log_max_size_mb.to_string(),
+            c.log_max_files.to_string(),
+        ];
+        for (hwnd, value) in self.edits.iter().zip(values) {
+            text(*hwnd, &value);
+        }
+        let flags = [
+            c.auto_repair_enabled,
+            c.force_on_reconnect,
+            c.dry_run,
+            c.start_minimized,
+            c.auto_start,
+            c.log_enabled,
+            c.notify_failure,
+            c.notify_success,
+        ];
+        for (hwnd, value) in self.checks.iter().zip(flags) {
+            check(*hwnd, value);
+        }
+        self.config = Some(c);
     }
-    fn settings(&self)->Result<Config>{
-        let mut c=self.config.clone().ok_or("Capture normal scrolling first")?;
-        let val=|i:usize|read(self.edits[i]);
-        let num=|i:usize|val(i).trim().parse::<u64>().map_err(|_|format!("Invalid {}",FIELDS[i]));
-        c.resolution=val(0).trim().to_lowercase();
-        c.poll_ms=num(1)?;c.timeout_ms=num(2)?;c.settle_ms=num(3)?;
-        c.reconnect_retry_count=u32::try_from(num(4)?).map_err(|_|"Retry count too large")?;
-        c.reconnect_retry_interval_ms=num(5)?;c.offline_poll_ms=num(6)?;
-        c.log_level=val(7).trim().to_uppercase();c.log_max_size_mb=num(8)?;
-        c.log_max_files=u32::try_from(num(9)?).map_err(|_|"Log file count too large")?;
-        c.auto_repair_enabled=checked(self.checks[0]);c.force_on_reconnect=checked(self.checks[1]);
-        c.dry_run=checked(self.checks[2]);c.start_minimized=checked(self.checks[3]);
-        c.auto_start=checked(self.checks[4]);c.log_enabled=checked(self.checks[5]);
-        c.notify_failure=checked(self.checks[6]);c.notify_success=checked(self.checks[7]);
-        c.validate()?;Ok(c)
+    fn settings(&self) -> Result<Config> {
+        let mut c = self
+            .config
+            .clone()
+            .ok_or("Capture normal scrolling first")?;
+        let val = |i: usize| read(self.edits[i]);
+        let num = |i: usize| {
+            val(i)
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid {}", FIELDS[i]))
+        };
+        c.resolution = val(0).trim().to_lowercase();
+        c.poll_ms = num(1)?;
+        c.timeout_ms = num(2)?;
+        c.settle_ms = num(3)?;
+        c.reconnect_retry_count = u32::try_from(num(4)?).map_err(|_| "Retry count too large")?;
+        c.reconnect_retry_interval_ms = num(5)?;
+        c.offline_poll_ms = num(6)?;
+        c.log_level = val(7).trim().to_uppercase();
+        c.log_max_size_mb = num(8)?;
+        c.log_max_files = u32::try_from(num(9)?).map_err(|_| "Log file count too large")?;
+        c.auto_repair_enabled = checked(self.checks[0]);
+        c.force_on_reconnect = checked(self.checks[1]);
+        c.dry_run = checked(self.checks[2]);
+        c.start_minimized = checked(self.checks[3]);
+        c.auto_start = checked(self.checks[4]);
+        c.log_enabled = checked(self.checks[5]);
+        c.notify_failure = checked(self.checks[6]);
+        c.notify_success = checked(self.checks[7]);
+        c.validate()?;
+        Ok(c)
     }
-    fn render(&mut self){
-        if unsafe{IsWindowVisible(self.hwnd)}==0{return;}
-        let info=if let Some(s)=&self.snapshot{
-            let device=match &s.config{
-                Some(c)=>format!("{} / PID {:04X} / slot {} / HID++ {} / Feature 0x2121",
-                    match c.receiver_pid{0xc52b|0xc532=>"Unifying",0xc548=>"Bolt",_=>"Logitech"},
-                    c.receiver_pid,c.slot,c.hid_version.as_deref().unwrap_or("unknown")),
-                None=>"No bound device — scan, select and capture".into(),
+    fn render(&mut self) {
+        if unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            return;
+        }
+        let info = if let Some(s) = &self.snapshot {
+            let device = match &s.config {
+                Some(c) => format!(
+                    "{} / PID {:04X} / slot {} / HID++ {} / Feature 0x2121",
+                    match c.receiver_pid {
+                        0xc52b | 0xc532 => "Unifying",
+                        0xc548 => "Bolt",
+                        _ => "Logitech",
+                    },
+                    c.receiver_pid,
+                    c.slot,
+                    c.hid_version.as_deref().unwrap_or("unknown")
+                ),
+                None => "No bound device — scan, select and capture".into(),
             };
-            let desired=s.config.as_ref().and_then(|c|c.validate().ok());
+            let desired = s.config.as_ref().and_then(|c| c.validate().ok());
             format!("{device}\r\nState: {:?}   Online: {}   Current / target: {:?} / {:?}\r\nUptime: {} s    Connected: {}    Last repair: {}\r\nSuccessful writes: {}   Failed writes: {}   Startup valid: {:?}\r\n{}",
                 s.monitor.phase,s.monitor.online,s.monitor.current,desired,now().saturating_sub(s.started),age(s.monitor.last_connection),age(s.monitor.last_repair),
                 s.monitor.successes,s.monitor.failed_writes,s.startup_ok,self.message)
-        }else{self.message.clone()};
-        text(self.status,&info);
+        } else {
+            self.message.clone()
+        };
+        text(self.status, &info);
     }
-    fn update_tray(&mut self){
-        if !self.has_tray{return;}
-        let state=self.snapshot.as_ref().map(|s|format!("Logi+ — {:?}",s.monitor.phase)).unwrap_or_else(||"Logi+ — initializing".into());
-        copy_wide(&mut self.tray.szTip,&state);
-        self.tray.uFlags=NIF_TIP;
-        unsafe{Shell_NotifyIconW(NIM_MODIFY,&self.tray);}
+    fn update_tray(&mut self) {
+        if !self.has_tray {
+            return;
+        }
+        let state = self
+            .snapshot
+            .as_ref()
+            .map(|s| format!("Logi+ — {:?}", s.monitor.phase))
+            .unwrap_or_else(|| "Logi+ — initializing".into());
+        copy_wide(&mut self.tray.szTip, &state);
+        self.tray.uFlags = NIF_TIP;
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+        }
     }
-    fn tick(&mut self){
-        if self.smoke{unsafe{DestroyWindow(self.hwnd);}return;}
-        loop{
-            let event=self.worker.as_ref().and_then(|w|w.rx.try_recv().ok());
-            match event{
-                Some(Event::Settings(c,initial))=>{
-                    let visible=!c.start_minimized;
+    fn tick(&mut self) {
+        if self.smoke {
+            unsafe {
+                DestroyWindow(self.hwnd);
+            }
+            return;
+        }
+        loop {
+            let event = self.worker.as_ref().and_then(|w| w.rx.try_recv().ok());
+            match event {
+                Some(Event::Settings(c, initial)) => {
+                    let visible = !c.start_minimized;
                     self.set_settings(*c);
-                    if initial && !self.settings_loaded && (visible||!self.has_tray){show(self.hwnd);}
-                    self.settings_loaded=true;
-                }
-                Some(Event::Devices(devices))=>{
-                    self.candidates=devices;
-                    unsafe{
-                        SendMessageW(self.devices,CB_RESETCONTENT,0,0);
-                        for c in &self.candidates{SendMessageW(self.devices,CB_ADDSTRING,0,wide(&c.label()).as_ptr() as isize);}
-                        if self.candidates.len()==1{SendMessageW(self.devices,CB_SETCURSEL,0,0);}
+                    if initial && !self.settings_loaded && (visible || !self.has_tray) {
+                        show(self.hwnd);
                     }
-                    if self.config.is_none(){show(self.hwnd);}
+                    self.settings_loaded = true;
                 }
-                Some(Event::State(s))=>{
-                    if self.message!=s.message{self.message=s.message.clone();}
-                    let changed=self.snapshot.as_ref().map(|old|old.monitor.phase)!=Some(s.monitor.phase);
-                    self.snapshot=Some(*s);if changed{self.update_tray();}
+                Some(Event::Devices(devices)) => {
+                    self.candidates = devices;
+                    unsafe {
+                        SendMessageW(self.devices, CB_RESETCONTENT, 0, 0);
+                        for c in &self.candidates {
+                            SendMessageW(
+                                self.devices,
+                                CB_ADDSTRING,
+                                0,
+                                wide(&c.label()).as_ptr() as isize,
+                            );
+                        }
+                        if self.candidates.len() == 1 {
+                            SendMessageW(self.devices, CB_SETCURSEL, 0, 0);
+                        }
+                    }
+                    if self.config.is_none() {
+                        show(self.hwnd);
+                    }
                 }
-                Some(Event::Message(s))=>{self.message=s;show(self.hwnd);}
-                Some(Event::Notice(s))=>if self.has_tray{
-                    self.tray.uFlags=NIF_INFO;self.tray.dwInfoFlags=NIIF_INFO;
-                    copy_wide(&mut self.tray.szInfoTitle,"Logi+");copy_wide(&mut self.tray.szInfo,&s);
-                    unsafe{Shell_NotifyIconW(NIM_MODIFY,&self.tray);}
-                },
-                Some(Event::Stopped)=>{self.message="Worker stopped".into();}
-                None=>break,
+                Some(Event::State(s)) => {
+                    if self.message != s.message {
+                        self.message = s.message.clone();
+                    }
+                    let changed = self.snapshot.as_ref().map(|old| old.monitor.phase)
+                        != Some(s.monitor.phase);
+                    self.snapshot = Some(*s);
+                    if changed {
+                        self.update_tray();
+                    }
+                }
+                Some(Event::Message(s)) => {
+                    self.message = s;
+                    show(self.hwnd);
+                }
+                Some(Event::Notice(s)) => {
+                    if self.has_tray {
+                        self.tray.uFlags = NIF_INFO;
+                        self.tray.dwInfoFlags = NIIF_INFO;
+                        copy_wide(&mut self.tray.szInfoTitle, "Logi+");
+                        copy_wide(&mut self.tray.szInfo, &s);
+                        unsafe {
+                            Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+                        }
+                    }
+                }
+                Some(Event::Stopped) => {
+                    self.message = "Worker stopped".into();
+                }
+                None => break,
             }
         }
         self.render();
     }
-    fn action(&mut self,id:u16){
-        match id{
-            SCAN=>self.send(Command::Scan),
-            CAPTURE=>{
-                let i=unsafe{SendMessageW(self.devices,CB_GETCURSEL,0,0)};
-                if i>=0 {
-                    if let Some(c)=self.candidates.get(i as usize).cloned(){
+    fn action(&mut self, id: u16) {
+        match id {
+            SCAN => self.send(Command::Scan),
+            CAPTURE => {
+                let i = unsafe { SendMessageW(self.devices, CB_GETCURSEL, 0, 0) };
+                if i >= 0 {
+                    if let Some(c) = self.candidates.get(i as usize).cloned() {
                         if confirm(self.hwnd,&format!("{}\nIs scrolling on Windows NORMAL now? This will replace the saved baseline.",c.label())){
                             self.send(Command::Capture(c));
                         }
                     }
-                }else{self.message="Scan and select a supported device first".into();}
+                } else {
+                    self.message = "Scan and select a supported device first".into();
+                }
             }
-            RECAPTURE=>if self.config.is_some()&&confirm(self.hwnd,"Is scrolling on Windows NORMAL now? Replace the saved baseline?"){self.send(Command::Recapture);},
-            FIX=>self.send(Command::Fix),
-            PAUSE=>self.send(Command::Pause),
-            SAVE=>match self.settings(){Ok(c)=>self.send(Command::Save(c)),Err(e)=>{self.message=e;}},
-            RESET=>if let Some(c)=&self.config{let defaults=c.defaults_preserving_binding();self.set_settings(defaults);self.message="Defaults staged; click Save settings to apply".into();},
-            STARTUP=>if let Some(mut c)=self.config.clone(){c.auto_start=!c.auto_start;self.send(Command::Save(c));},
-            LOGS=>{
-                let dir=self.path.parent().unwrap_or_else(||std::path::Path::new(".")).join("logs");
-                if let Err(e)=std::fs::create_dir_all(&dir){self.message=e.to_string();}
-                else{unsafe{ShellExecuteW(self.hwnd,wide("open").as_ptr(),wide(&dir.to_string_lossy()).as_ptr(),null(),null(),SW_SHOWNORMAL);}}
+            RECAPTURE => {
+                if self.config.is_some()
+                    && confirm(
+                        self.hwnd,
+                        "Is scrolling on Windows NORMAL now? Replace the saved baseline?",
+                    )
+                {
+                    self.send(Command::Recapture);
+                }
             }
-            SHOW=>show(self.hwnd),
-            ABOUT=>unsafe{MessageBoxW(self.hwnd,wide(concat!("Logi+ ",env!("CARGO_PKG_VERSION"),"\nPortable, offline HID++ wheel recovery.")).as_ptr(),wide("About Logi+").as_ptr(),MB_OK|MB_ICONINFORMATION);},
-            EXIT=>unsafe{DestroyWindow(self.hwnd);},
-            _=>{},
+            FIX => self.send(Command::Fix),
+            PAUSE => self.send(Command::Pause),
+            SAVE => match self.settings() {
+                Ok(c) => self.send(Command::Save(c)),
+                Err(e) => {
+                    self.message = e;
+                }
+            },
+            RESET => {
+                if let Some(c) = &self.config {
+                    let defaults = c.defaults_preserving_binding();
+                    self.set_settings(defaults);
+                    self.message = "Defaults staged; click Save settings to apply".into();
+                }
+            }
+            STARTUP => {
+                if let Some(mut c) = self.config.clone() {
+                    c.auto_start = !c.auto_start;
+                    self.send(Command::Save(c));
+                }
+            }
+            LOGS => {
+                let dir = self
+                    .path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("logs");
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    self.message = e.to_string();
+                } else {
+                    unsafe {
+                        ShellExecuteW(
+                            self.hwnd,
+                            wide("open").as_ptr(),
+                            wide(&dir.to_string_lossy()).as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+            }
+            SHOW => show(self.hwnd),
+            ABOUT => unsafe {
+                MessageBoxW(
+                    self.hwnd,
+                    wide(concat!(
+                        "Logi+ ",
+                        env!("CARGO_PKG_VERSION"),
+                        "\nPortable, offline HID++ wheel recovery."
+                    ))
+                    .as_ptr(),
+                    wide("About Logi+").as_ptr(),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            },
+            EXIT => unsafe {
+                DestroyWindow(self.hwnd);
+            },
+            _ => {}
         }
         self.render();
     }
-    fn menu(&mut self){
-        unsafe{
-            let menu=CreatePopupMenu();if menu==0{return;}
-            let state=self.snapshot.as_ref().map(|s|format!("Status: {:?}",s.monitor.phase)).unwrap_or_else(||"Initializing".into());
-            AppendMenuW(menu,MF_STRING|MF_GRAYED,0,wide(&state).as_ptr());
-            for (id,title) in [(SHOW,"Open control panel"),(FIX,"Repair now"),(SCAN,"Scan devices"),(PAUSE,if self.config.as_ref().is_some_and(|c|c.auto_repair_enabled){"Pause automatic repair"}else{"Resume automatic repair"}),(STARTUP,"Toggle start with Windows"),(LOGS,"Open logs"),(ABOUT,"About"),(EXIT,"Exit")]{
-                AppendMenuW(menu,MF_STRING,id as usize,wide(title).as_ptr());
+    fn menu(&mut self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu == 0 {
+                return;
             }
-            let mut point:POINT=std::mem::zeroed();GetCursorPos(&mut point);SetForegroundWindow(self.hwnd);
-            let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,self.hwnd,null());
-            DestroyMenu(menu);PostMessageW(self.hwnd,WM_NULL,0,0);
-            if id!=0{self.action(id as u16);}
+            let state = self
+                .snapshot
+                .as_ref()
+                .map(|s| format!("Status: {:?}", s.monitor.phase))
+                .unwrap_or_else(|| "Initializing".into());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(&state).as_ptr());
+            for (id, title) in [
+                (SHOW, "Open control panel"),
+                (FIX, "Repair now"),
+                (SCAN, "Scan devices"),
+                (
+                    PAUSE,
+                    if self.config.as_ref().is_some_and(|c| c.auto_repair_enabled) {
+                        "Pause automatic repair"
+                    } else {
+                        "Resume automatic repair"
+                    },
+                ),
+                (STARTUP, "Toggle start with Windows"),
+                (LOGS, "Open logs"),
+                (ABOUT, "About"),
+                (EXIT, "Exit"),
+            ] {
+                AppendMenuW(menu, MF_STRING, id as usize, wide(title).as_ptr());
+            }
+            let mut point: POINT = std::mem::zeroed();
+            GetCursorPos(&mut point);
+            SetForegroundWindow(self.hwnd);
+            let id = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            if id != 0 {
+                self.action(id as u16);
+            }
         }
     }
 }
-unsafe extern "system" fn wndproc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
-    if msg==WM_DESTROY{PostQuitMessage(0);return 0;}
-    if msg==platform::SHOW_WINDOW{show(hwnd);return 0;}
-    let handled=UI.with(|slot|{
-        let Ok(mut state)=slot.try_borrow_mut()else{return false;};
-        let Some(ui)=state.as_mut()else{return false;};
-        match msg{
-            WM_CLOSE=>{if ui.has_tray{ShowWindow(hwnd,SW_HIDE);}else{DestroyWindow(hwnd);}true}
-            WM_TIMER if w==TIMER=>{ui.tick();true}
-            WM_COMMAND=>{ui.action((w&0xffff)as u16);true}
-            TRAY_MSG=>{match l as u32{WM_LBUTTONDBLCLK=>show(hwnd),WM_RBUTTONUP=>ui.menu(),_=>{}}true}
-            _=>false,
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if msg == platform::SHOW_WINDOW {
+        show(hwnd);
+        return 0;
+    }
+    let handled = UI.with(|slot| {
+        let Ok(mut state) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(ui) = state.as_mut() else {
+            return false;
+        };
+        match msg {
+            WM_CLOSE => {
+                if ui.has_tray {
+                    ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    DestroyWindow(hwnd);
+                }
+                true
+            }
+            WM_TIMER if w == TIMER => {
+                ui.tick();
+                true
+            }
+            WM_COMMAND => {
+                ui.action((w & 0xffff) as u16);
+                true
+            }
+            TRAY_MSG => {
+                match l as u32 {
+                    WM_LBUTTONDBLCLK => show(hwnd),
+                    WM_RBUTTONUP => ui.menu(),
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
         }
     });
-    if handled{0}else{DefWindowProcW(hwnd,msg,w,l)}
+    if handled {
+        0
+    } else {
+        DefWindowProcW(hwnd, msg, w, l)
+    }
 }
-pub fn run(path:PathBuf,smoke:bool)->Result<()>{
+pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
     // Window and child controls are only accessed from this GUI thread. Worker
     // communicates via owned channel messages; no HID or file operations in callbacks.
-    unsafe{
-        let instance=GetModuleHandleW(null());
-        let name=wide(platform::CLASS);
-        let icon=original_icon();
-        let class=WNDCLASSW{style:CS_HREDRAW|CS_VREDRAW,lpfnWndProc:Some(wndproc),cbClsExtra:0,cbWndExtra:0,
-            hInstance:instance,hIcon:icon,hCursor:LoadCursorW(0,IDC_ARROW),hbrBackground:(COLOR_WINDOW+1) as isize,lpszMenuName:null(),lpszClassName:name.as_ptr()};
-        if RegisterClassW(&class)==0{if icon!=0{DestroyIcon(icon);}return Err("RegisterClassW failed".into());}
-        let hwnd=CreateWindowExW(0,name.as_ptr(),wide("Logi+ — Wheel Recovery").as_ptr(),
-            WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,740,705,0,0,instance,null());
-        if hwnd==0{if icon!=0{DestroyIcon(icon);}return Err("CreateWindowExW failed".into());}
-        label(hwnd,"Device and runtime status",15,12,690,20);
-        let status=label(hwnd,"Initializing...",15,36,690,112);
-        label(hwnd,"Supported devices (read only)",15,151,240,20);
-        let devices=control(hwnd,"COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32,15,175,690,150,101);
-        button(hwnd,"Scan",15,208,85,SCAN);button(hwnd,"Capture normal",106,208,130,CAPTURE);
-        button(hwnd,"Recapture",242,208,105,RECAPTURE);button(hwnd,"Repair now",353,208,105,FIX);
-        button(hwnd,"Pause / resume",464,208,120,PAUSE);button(hwnd,"Logs",590,208,115,LOGS);
-        label(hwnd,"Settings — changes apply only after Save",15,251,690,22);
-        let mut edits=Vec::new();
-        for (i,field) in FIELDS.iter().enumerate(){
-            let col=(i/5) as i32;let row=(i%5) as i32;let x=15+col*350;let y=278+row*31;
-            label(hwnd,field,x,y+4,208,22);
-            edits.push(control(hwnd,"EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,x+210,y,125,24,200+i as u16));
-        }
-        let mut checks=Vec::new();
-        for (i,title) in CHECKS.iter().enumerate(){
-            let col=(i%2) as i32;let row=(i/2) as i32;
-            checks.push(control(hwnd,"BUTTON",title,WS_TABSTOP|BS_AUTOCHECKBOX as u32,15+col*350,443+row*30,330,26,300+i as u16));
-        }
-        button(hwnd,"Save settings",15,570,150,SAVE);button(hwnd,"Reset defaults",175,570,150,RESET);
-        button(hwnd,"About",335,570,100,ABOUT);button(hwnd,"Exit",585,570,120,EXIT);
-        label(hwnd,"Normal close hides the panel. Exit stops HID monitoring. No network.",15,612,690,25);
-        if status==0||devices==0||edits.contains(&0)||checks.contains(&0){DestroyWindow(hwnd);if icon!=0{DestroyIcon(icon);}return Err("Unable to create GUI controls".into());}
-        let mut tray:NOTIFYICONDATAW=std::mem::zeroed();
-        tray.cbSize=std::mem::size_of::<NOTIFYICONDATAW>() as u32;tray.hWnd=hwnd;tray.uID=1;
-        tray.uFlags=NIF_MESSAGE|NIF_ICON|NIF_TIP;tray.uCallbackMessage=TRAY_MSG;tray.hIcon=icon;
-        copy_wide(&mut tray.szTip,"Logi+");
-        let has_tray=Shell_NotifyIconW(NIM_ADD,&tray)!=0;
-        let worker=if smoke{None}else{match Worker::start(path.clone(),false,false){Ok(w)=>Some(w),Err(e)=>{if has_tray{Shell_NotifyIconW(NIM_DELETE,&tray);}DestroyWindow(hwnd);if icon!=0{DestroyIcon(icon);}return Err(e);}}};
-        UI.with(|s|*s.borrow_mut()=Some(Ui{worker,path,hwnd,status,devices,edits,checks,candidates:Vec::new(),config:None,
-            snapshot:None,message:"Initializing...".into(),tray,has_tray,smoke,settings_loaded:false}));
-        if !smoke&&!has_tray{show(hwnd);}
-        if SetTimer(hwnd,TIMER,if smoke{100}else{250},None)==0{DestroyWindow(hwnd);}
-        let mut msg:MSG=std::mem::zeroed();
-        let result=loop{
-            let result=GetMessageW(&mut msg,0,0,0);
-            if result<=0{break result;}
-            TranslateMessage(&msg);DispatchMessageW(&msg);
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let name = wide(platform::CLASS);
+        let icon = original_icon();
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: LoadCursorW(0, IDC_ARROW),
+            hbrBackground: (COLOR_WINDOW + 1) as isize,
+            lpszMenuName: null(),
+            lpszClassName: name.as_ptr(),
         };
-        UI.with(|slot|{
-            if let Some(mut ui)=slot.borrow_mut().take(){
-                if ui.has_tray{Shell_NotifyIconW(NIM_DELETE,&ui.tray);}
-                if let Some(worker)=ui.worker.as_mut(){worker.stop();}
+        if RegisterClassW(&class) == 0 {
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return Err("RegisterClassW failed".into());
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            name.as_ptr(),
+            wide("Logi+ — Wheel Recovery").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            740,
+            705,
+            0,
+            0,
+            instance,
+            null(),
+        );
+        if hwnd == 0 {
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return Err("CreateWindowExW failed".into());
+        }
+        label(hwnd, "Device and runtime status", 15, 12, 690, 20);
+        let status = label(hwnd, "Initializing...", 15, 36, 690, 112);
+        label(hwnd, "Supported devices (read only)", 15, 151, 240, 20);
+        let devices = control(
+            hwnd,
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            15,
+            175,
+            690,
+            150,
+            101,
+        );
+        button(hwnd, "Scan", 15, 208, 85, SCAN);
+        button(hwnd, "Capture normal", 106, 208, 130, CAPTURE);
+        button(hwnd, "Recapture", 242, 208, 105, RECAPTURE);
+        button(hwnd, "Repair now", 353, 208, 105, FIX);
+        button(hwnd, "Pause / resume", 464, 208, 120, PAUSE);
+        button(hwnd, "Logs", 590, 208, 115, LOGS);
+        label(
+            hwnd,
+            "Settings — changes apply only after Save",
+            15,
+            251,
+            690,
+            22,
+        );
+        let mut edits = Vec::new();
+        for (i, field) in FIELDS.iter().enumerate() {
+            let col = (i / 5) as i32;
+            let row = (i % 5) as i32;
+            let x = 15 + col * 350;
+            let y = 278 + row * 31;
+            label(hwnd, field, x, y + 4, 208, 22);
+            edits.push(control(
+                hwnd,
+                "EDIT",
+                "",
+                WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+                x + 210,
+                y,
+                125,
+                24,
+                200 + i as u16,
+            ));
+        }
+        let mut checks = Vec::new();
+        for (i, title) in CHECKS.iter().enumerate() {
+            let col = (i % 2) as i32;
+            let row = (i / 2) as i32;
+            checks.push(control(
+                hwnd,
+                "BUTTON",
+                title,
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                15 + col * 350,
+                443 + row * 30,
+                330,
+                26,
+                300 + i as u16,
+            ));
+        }
+        button(hwnd, "Save settings", 15, 570, 150, SAVE);
+        button(hwnd, "Reset defaults", 175, 570, 150, RESET);
+        button(hwnd, "About", 335, 570, 100, ABOUT);
+        button(hwnd, "Exit", 585, 570, 120, EXIT);
+        label(
+            hwnd,
+            "Normal close hides the panel. Exit stops HID monitoring. No network.",
+            15,
+            612,
+            690,
+            25,
+        );
+        if status == 0 || devices == 0 || edits.contains(&0) || checks.contains(&0) {
+            DestroyWindow(hwnd);
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return Err("Unable to create GUI controls".into());
+        }
+        let mut tray: NOTIFYICONDATAW = std::mem::zeroed();
+        tray.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        tray.hWnd = hwnd;
+        tray.uID = 1;
+        tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        tray.uCallbackMessage = TRAY_MSG;
+        tray.hIcon = icon;
+        copy_wide(&mut tray.szTip, "Logi+");
+        let has_tray = Shell_NotifyIconW(NIM_ADD, &tray) != 0;
+        let initial_visible = !path.exists();
+        let worker = if smoke {
+            None
+        } else {
+            match Worker::start(path.clone(), false, false) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    if has_tray {
+                        Shell_NotifyIconW(NIM_DELETE, &tray);
+                    }
+                    DestroyWindow(hwnd);
+                    if icon != 0 {
+                        DestroyIcon(icon);
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        UI.with(|s| {
+            *s.borrow_mut() = Some(Ui {
+                worker,
+                path,
+                hwnd,
+                status,
+                devices,
+                edits,
+                checks,
+                candidates: Vec::new(),
+                config: None,
+                snapshot: None,
+                message: "Initializing...".into(),
+                tray,
+                has_tray,
+                smoke,
+                settings_loaded: false,
+            })
+        });
+        if !smoke && (initial_visible || !has_tray) {
+            show(hwnd);
+        }
+        let timer_failed = SetTimer(hwnd, TIMER, if smoke { 100 } else { 250 }, None) == 0;
+        if timer_failed {
+            DestroyWindow(hwnd);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        let result = loop {
+            let result = GetMessageW(&mut msg, 0, 0, 0);
+            if result <= 0 {
+                break result;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        };
+        UI.with(|slot| {
+            if let Some(mut ui) = slot.borrow_mut().take() {
+                if ui.has_tray {
+                    Shell_NotifyIconW(NIM_DELETE, &ui.tray);
+                }
+                if let Some(worker) = ui.worker.as_mut() {
+                    worker.stop();
+                }
             }
         });
-        if icon!=0{DestroyIcon(icon);}
-        if result<0{Err("Windows message loop failed".into())}else{Ok(())}
+        if icon != 0 {
+            DestroyIcon(icon);
+        }
+        if timer_failed {
+            Err("Unable to initialize GUI timer".into())
+        } else if result < 0 {
+            Err("Windows message loop failed".into())
+        } else {
+            Ok(())
+        }
     }
 }

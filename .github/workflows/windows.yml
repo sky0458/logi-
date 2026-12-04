@@ -18,20 +18,12 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup component add rustfmt clippy --toolchain stable
-      - name: Generate lockfile if absent
-        run: |
-          if (!(Test-Path Cargo.lock)) { cargo +stable generate-lockfile }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Output 'LOGI_LOCKFILE_BEGIN'
-          Get-Content Cargo.lock
-          Write-Output 'LOGI_LOCKFILE_END'
+      - name: Verify committed lockfile
+        run: cargo +stable metadata --locked --format-version 1 --no-deps
       - name: Format check
         id: fmt
-        continue-on-error: true
         run: cargo +stable fmt --all -- --check
       - name: Lint
-        id: lint
-        continue-on-error: true
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         run: cargo +stable test --locked --all-targets
@@ -51,15 +43,21 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/logi-plus.exe dist/
           Copy-Item README.md,CHANGELOG.md,logi-plus.example.toml,Cargo.lock dist/
           Get-FileHash dist/logi-plus.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
-          $dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio' -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue | Where-Object FullName -match 'Hostx64\\x64' | Select-Object -First 1
-          if ($dumpbin) { & $dumpbin.FullName /dependents dist/logi-plus.exe | Out-File dist/dependencies.txt }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio tools not found' }
+          $dumpbin = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'bin\Hostx64\x64\dumpbin.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin not found' }
+          & $dumpbin /dependents dist/logi-plus.exe | Tee-Object -FilePath dist/dependencies.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Path dist/dependencies.txt -Pattern 'VCRUNTIME\d|MSVCP\d|WEBVIEW2LOADER|HIDAPI\.DLL') { throw 'Unexpected external runtime dependency' }
       - uses: actions/upload-artifact@v4
         with:
           name: logi-plus-windows-x64
           path: dist/
           if-no-files-found: error
-      - name: Formatting remediation output (CI bootstrap)
-        if: always() && steps.fmt.outcome == 'failure'
+      - name: Formatting remediation output
+        if: failure() && steps.fmt.outcome == 'failure'
         run: |
           cargo +stable fmt --all
           Get-ChildItem src -Filter *.rs -Recurse | ForEach-Object {
@@ -67,7 +65,3 @@ jobs:
             $encoded = [Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName))
             Write-Output "LOGI_FMT $relative $encoded"
           }
-      - name: Enforce quality gates
-        if: always()
-        run: |
-          if ('${{ steps.fmt.outcome }}' -ne 'success' -or '${{ steps.lint.outcome }}' -ne 'success') { throw 'Formatting or lint gate failed' }

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::protocol::{self, Client, Result, Transport};
-use hidapi::{HidApi, HidDevice, DeviceInfo};
+use hidapi::{DeviceInfo, HidApi, HidDevice};
 use std::{thread, time::Duration};
 
 struct Hid {
@@ -8,7 +8,9 @@ struct Hid {
     long: Option<HidDevice>,
 }
 impl Hid {
-    fn prefer_short(&self) -> bool { self.short.is_some() }
+    fn prefer_short(&self) -> bool {
+        self.short.is_some()
+    }
 }
 impl Transport for Hid {
     fn write(&self, data: &[u8]) -> Result<()> {
@@ -16,10 +18,13 @@ impl Transport for Hid {
             Some(0x10) => self.short.as_ref(),
             Some(0x11) => self.long.as_ref(),
             _ => None,
-        }.ok_or("Missing HID++ report endpoint")?;
+        }
+        .ok_or("Missing HID++ report endpoint")?;
         let n = device.write(data).map_err(|e| format!("HID write: {e}"))?;
         // Some Windows backends report the padded HID report length.
-        if n < data.len() { return Err(format!("Short HID write: {n}")); }
+        if n < data.len() {
+            return Err(format!("Short HID write: {n}"));
+        }
         Ok(())
     }
     fn read(&self, data: &mut [u8], timeout_ms: i32) -> Result<usize> {
@@ -32,43 +37,69 @@ impl Transport for Hid {
                 opened += 1;
                 match device.read_timeout(data, 0) {
                     Ok(n) if n > 0 => return Ok(n),
-                    Ok(_) => {},
+                    Ok(_) => {}
                     Err(e) => errors.push(e.to_string()),
                 }
             }
             if opened == 0 || errors.len() == opened {
                 return Err(format!("HID read failed: {}", errors.join("; ")));
             }
-            if start.elapsed() >= timeout { return Ok(0); }
+            if start.elapsed() >= timeout {
+                return Ok(0);
+            }
             thread::sleep(Duration::from_millis(2));
         }
     }
 }
 
 pub fn endpoints(api: &HidApi) -> impl Iterator<Item = &DeviceInfo> {
-    api.device_list().filter(|d| d.vendor_id() == 0x046d &&
-        d.usage_page() == 0xff00 && matches!(d.usage(), 1 | 2))
+    api.device_list().filter(|d| {
+        d.vendor_id() == 0x046d && d.usage_page() == 0xff00 && matches!(d.usage(), 1 | 2)
+    })
 }
 fn serial(d: &DeviceInfo) -> Option<&str> {
     d.serial_number().filter(|s| !s.is_empty())
 }
 
 fn open(api: &HidApi, config: &Config) -> Result<(Hid, Option<String>)> {
-    let candidates: Vec<_> = endpoints(api).filter(|d| {
-        d.product_id() == config.receiver_pid &&
-        config.receiver_serial.as_deref().filter(|s| !s.is_empty()).map_or(true, |s| serial(d) == Some(s))
-    }).collect();
-    let shorts: Vec<_> = candidates.iter().copied().filter(|d| d.usage() == 1).collect();
-    let longs: Vec<_> = candidates.iter().copied().filter(|d| d.usage() == 2).collect();
+    let candidates: Vec<_> = endpoints(api)
+        .filter(|d| {
+            d.product_id() == config.receiver_pid
+                && config
+                    .receiver_serial
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|s| serial(d) == Some(s))
+        })
+        .collect();
+    let shorts: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|d| d.usage() == 1)
+        .collect();
+    let longs: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|d| d.usage() == 2)
+        .collect();
     if candidates.is_empty() || shorts.len() > 1 || longs.len() > 1 {
-        return Err(format!("Expected unique HID++ receiver interfaces; short={}, long={}", shorts.len(), longs.len()));
+        return Err(format!(
+            "Expected unique HID++ receiver interfaces; short={}, long={}",
+            shorts.len(),
+            longs.len()
+        ));
     }
     if let (Some(s), Some(l)) = (shorts.first(), longs.first()) {
         if let (Some(a), Some(b)) = (serial(s), serial(l)) {
-            if a != b { return Err("Short and long receiver serials differ".into()); }
+            if a != b {
+                return Err("Short and long receiver serials differ".into());
+            }
         }
     }
-    let connect = |d: &&DeviceInfo| d.open_device(api).map_err(|e| format!("Open usage {:04x}: {e}", d.usage()));
+    let connect = |d: &&DeviceInfo| {
+        d.open_device(api)
+            .map_err(|e| format!("Open usage {:04x}: {e}", d.usage()))
+    };
     let short = shorts.first().map(connect).transpose()?;
     let long = longs.first().map(connect).transpose()?;
     let identity = candidates.iter().find_map(|d| serial(d)).map(str::to_owned);
@@ -77,7 +108,12 @@ fn open(api: &HidApi, config: &Config) -> Result<(Hid, Option<String>)> {
 
 // Use short requests on receivers that expose the short collection; a
 // read-only feature probe can fall back to long reports before any writes.
-fn wheel_client<'a>(device: &'a Hid, slot: u8, timeout: Duration, seed: u8) -> Result<(Client<'a, Hid>, u8)> {
+fn wheel_client<'a>(
+    device: &'a Hid,
+    slot: u8,
+    timeout: Duration,
+    seed: u8,
+) -> Result<(Client<'a, Hid>, u8)> {
     let mut c = Client::new(device, slot, timeout, seed);
     c.prefer_short(device.prefer_short());
     match c.wheel_index() {
@@ -92,7 +128,6 @@ fn wheel_client<'a>(device: &'a Hid, slot: u8, timeout: Duration, seed: u8) -> R
         Err(e) => Err(e),
     }
 }
-
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -109,12 +144,19 @@ impl Candidate {
             0xc548 => "Bolt",
             _ => "Logitech HID++",
         };
-        format!("{kind} {:04X} / slot {} / HID++ {} / mode {}", self.pid, self.slot,
-            self.version.map(|(a,b)| format!("{a}.{b}")).unwrap_or_else(|| "?".into()), self.mode)
+        format!(
+            "{kind} {:04X} / slot {} / HID++ {} / mode {}",
+            self.pid,
+            self.slot,
+            self.version
+                .map(|(a, b)| format!("{a}.{b}"))
+                .unwrap_or_else(|| "?".into()),
+            self.mode
+        )
     }
     pub fn config(&self) -> Config {
         let mut c = Config::new(self.pid, self.slot, self.serial.clone(), self.mode);
-        c.hid_version = self.version.map(|(a,b)| format!("{a}.{b}"));
+        c.hid_version = self.version.map(|(a, b)| format!("{a}.{b}"));
         c
     }
 }
@@ -125,13 +167,23 @@ pub struct Session {
     seed: u8,
 }
 impl Session {
-    pub fn new() -> Self { Self { api: None, device: None, seed: 0 } }
-    pub fn reset(&mut self) { self.device = None; }
+    pub fn new() -> Self {
+        Self {
+            api: None,
+            device: None,
+            seed: 0,
+        }
+    }
+    pub fn reset(&mut self) {
+        self.device = None;
+    }
     fn api(&mut self) -> Result<&mut HidApi> {
         if self.api.is_none() {
             self.api = Some(HidApi::new().map_err(|e| e.to_string())?);
         }
-        self.api.as_mut().ok_or_else(|| "HID API unavailable".into())
+        self.api
+            .as_mut()
+            .ok_or_else(|| "HID API unavailable".into())
     }
     pub fn scan(&mut self, verbose: bool) -> Result<Vec<Candidate>> {
         self.reset();
@@ -139,7 +191,14 @@ impl Session {
         api.refresh_devices().map_err(|e| e.to_string())?;
         if verbose {
             for d in api.device_list().filter(|d| d.vendor_id() == 0x046d) {
-                println!("HID PID={:04x} usage={:04x}:{:04x} interface={} product={:?}", d.product_id(), d.usage_page(), d.usage(), d.interface_number(), d.product_string());
+                println!(
+                    "HID PID={:04x} usage={:04x}:{:04x} interface={} product={:?}",
+                    d.product_id(),
+                    d.usage_page(),
+                    d.usage(),
+                    d.interface_number(),
+                    d.product_string()
+                );
             }
         }
         let mut pids: Vec<u16> = endpoints(api).map(|d| d.product_id()).collect();
@@ -150,7 +209,12 @@ impl Session {
             let config = Config::new(pid, 1, None, 0);
             let (device, serial) = match open(api, &config) {
                 Ok(pair) => pair,
-                Err(e) => { if verbose { println!("PID={pid:04x}: {e}"); } continue; }
+                Err(e) => {
+                    if verbose {
+                        println!("PID={pid:04x}: {e}");
+                    }
+                    continue;
+                }
             };
             for slot in 1..=6 {
                 let result = wheel_client(&device, slot, Duration::from_millis(650), slot)
@@ -161,11 +225,23 @@ impl Session {
                     });
                 match result {
                     Ok((mode, version)) => {
-                        let candidate = Candidate { pid, slot, serial: serial.clone(), version, mode };
-                        if verbose { println!("SUPPORTED {}", candidate.label()); }
+                        let candidate = Candidate {
+                            pid,
+                            slot,
+                            serial: serial.clone(),
+                            version,
+                            mode,
+                        };
+                        if verbose {
+                            println!("SUPPORTED {}", candidate.label());
+                        }
                         found.push(candidate);
                     }
-                    Err(e) => if verbose { println!("PID={pid:04x} slot={slot}: {e}"); },
+                    Err(e) => {
+                        if verbose {
+                            println!("PID={pid:04x} slot={slot}: {e}");
+                        }
+                    }
                 }
             }
         }
@@ -176,39 +252,83 @@ impl Session {
         let api = self.api()?;
         api.refresh_devices().map_err(|e| e.to_string())?;
         let (device, serial) = open(api, config)?;
-        let (mut c, index) = wheel_client(&device, config.slot, Duration::from_millis(config.timeout_ms), 0)?;
+        let (mut c, index) = wheel_client(
+            &device,
+            config.slot,
+            Duration::from_millis(config.timeout_ms),
+            0,
+        )?;
         let mode = c.get_mode(index)?;
         protocol::validate_mode(mode)?;
-        Ok(Candidate { pid: config.receiver_pid, slot: config.slot, serial, mode, version: c.ping().ok() })
+        Ok(Candidate {
+            pid: config.receiver_pid,
+            slot: config.slot,
+            serial,
+            mode,
+            version: c.ping().ok(),
+        })
     }
-    pub fn probe(&mut self, config: &Config, reconnect: bool, manual: bool, dry_run: bool) -> std::result::Result<Observation, ProbeError> {
+    pub fn probe(
+        &mut self,
+        config: &Config,
+        reconnect: bool,
+        manual: bool,
+        dry_run: bool,
+    ) -> std::result::Result<Observation, ProbeError> {
         let result = self.probe_inner(config, reconnect, manual, dry_run);
-        if result.is_err() { self.reset(); }
+        if result.is_err() {
+            self.reset();
+        }
         result
     }
-    fn probe_inner(&mut self, config: &Config, reconnect: bool, manual: bool, dry_run: bool) -> std::result::Result<Observation, ProbeError> {
+    fn probe_inner(
+        &mut self,
+        config: &Config,
+        reconnect: bool,
+        manual: bool,
+        dry_run: bool,
+    ) -> std::result::Result<Observation, ProbeError> {
         if self.device.is_none() {
             let api = self.api().map_err(ProbeError::offline)?;
-            api.refresh_devices().map_err(|e| ProbeError::offline(e.to_string()))?;
+            api.refresh_devices()
+                .map_err(|e| ProbeError::offline(e.to_string()))?;
             let (device, _) = open(api, config).map_err(ProbeError::offline)?;
             self.device = Some(device);
         }
-        let device = self.device.as_ref().ok_or_else(|| ProbeError::offline("No HID device".into()))?;
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| ProbeError::offline("No HID device".into()))?;
         self.seed = self.seed.wrapping_add(5);
-        let (mut c, mut index) = wheel_client(device, config.slot, Duration::from_millis(config.timeout_ms), self.seed)
-            .map_err(ProbeError::offline)?;
+        let (mut c, mut index) = wheel_client(
+            device,
+            config.slot,
+            Duration::from_millis(config.timeout_ms),
+            self.seed,
+        )
+        .map_err(ProbeError::offline)?;
         if reconnect && config.settle_ms > 0 {
             thread::sleep(Duration::from_millis(config.settle_ms));
             index = c.wheel_index().map_err(ProbeError::offline)?;
         }
         let current = c.get_mode(index).map_err(ProbeError::offline)?;
         let desired = config.validate().map_err(ProbeError::offline)?;
-        let write = manual || protocol::should_write(current, desired, reconnect, config.force_on_reconnect);
+        let write = manual
+            || protocol::should_write(current, desired, reconnect, config.force_on_reconnect);
         let applied = write && !dry_run;
         if applied {
-            c.set_mode(index, desired).map_err(|message| ProbeError { message, attempted: true })?;
+            c.set_mode(index, desired).map_err(|message| ProbeError {
+                message,
+                attempted: true,
+            })?;
         }
-        Ok(Observation { current: if applied { desired } else { current }, previous: current, desired, applied, would_write: write && dry_run })
+        Ok(Observation {
+            current: if applied { desired } else { current },
+            previous: current,
+            desired,
+            applied,
+            would_write: write && dry_run,
+        })
     }
 }
 
@@ -221,7 +341,15 @@ pub struct Observation {
 }
 
 #[derive(Debug)]
-pub struct ProbeError { pub message: String, pub attempted: bool }
+pub struct ProbeError {
+    pub message: String,
+    pub attempted: bool,
+}
 impl ProbeError {
-    fn offline(message: String) -> Self { Self { message, attempted: false } }
+    fn offline(message: String) -> Self {
+        Self {
+            message,
+            attempted: false,
+        }
+    }
 }

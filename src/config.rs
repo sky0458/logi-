@@ -2,13 +2,27 @@ use crate::protocol::{desired_mode, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
-fn yes() -> bool { true }
-fn retries() -> u32 { 3 }
-fn retry_ms() -> u64 { 500 }
-fn offline_ms() -> u64 { 1500 }
-fn log_level() -> String { "INFO".into() }
-fn log_mb() -> u64 { 5 }
-fn log_files() -> u32 { 3 }
+fn yes() -> bool {
+    true
+}
+fn retries() -> u32 {
+    3
+}
+fn retry_ms() -> u64 {
+    500
+}
+fn offline_ms() -> u64 {
+    1500
+}
+fn log_level() -> String {
+    "INFO".into()
+}
+fn log_mb() -> u64 {
+    5
+}
+fn log_files() -> u32 {
+    3
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -52,45 +66,90 @@ pub struct Config {
 }
 impl Config {
     pub fn new(pid: u16, slot: u8, serial: Option<String>, baseline_mode: u8) -> Self {
-        Self { receiver_pid: pid, slot, receiver_serial: serial, baseline_mode,
-            resolution: "captured".into(), poll_ms: 1000, timeout_ms: 350, settle_ms: 250,
-            force_on_reconnect: true, dry_run: false, hid_version: None,
-            reconnect_retry_count: retries(), reconnect_retry_interval_ms: retry_ms(),
-            offline_poll_ms: offline_ms(), auto_repair_enabled: true, start_minimized: true,
-            auto_start: false, log_enabled: true, log_level: log_level(),
-            log_max_size_mb: log_mb(), log_max_files: log_files(),
-            notify_failure: false, notify_success: false }
+        Self {
+            receiver_pid: pid,
+            slot,
+            receiver_serial: serial,
+            baseline_mode,
+            resolution: "captured".into(),
+            poll_ms: 1000,
+            timeout_ms: 350,
+            settle_ms: 250,
+            force_on_reconnect: true,
+            dry_run: false,
+            hid_version: None,
+            reconnect_retry_count: retries(),
+            reconnect_retry_interval_ms: retry_ms(),
+            offline_poll_ms: offline_ms(),
+            auto_repair_enabled: true,
+            start_minimized: true,
+            auto_start: false,
+            log_enabled: true,
+            log_level: log_level(),
+            log_max_size_mb: log_mb(),
+            log_max_files: log_files(),
+            notify_failure: false,
+            notify_success: false,
+        }
     }
     pub fn validate(&self) -> Result<u8> {
-        if self.receiver_pid == 0 { return Err("Receiver PID is required".into()); }
-        if !(1..=6).contains(&self.slot) { return Err("Receiver slot must be 1..6".into()); }
-        if !(250..=60000).contains(&self.poll_ms) { return Err("poll_ms must be 250..60000".into()); }
-        if !(50..=5000).contains(&self.timeout_ms) { return Err("timeout_ms must be 50..5000".into()); }
-        if self.settle_ms > 5000 { return Err("settle_ms must be <=5000".into()); }
-        if !(1..=10).contains(&self.reconnect_retry_count) { return Err("retry count must be 1..10".into()); }
-        if !(100..=60000).contains(&self.reconnect_retry_interval_ms) { return Err("retry interval must be 100..60000".into()); }
-        if !(250..=60000).contains(&self.offline_poll_ms) { return Err("offline interval must be 250..60000".into()); }
+        if self.receiver_pid == 0 {
+            return Err("Receiver PID is required".into());
+        }
+        if !(1..=6).contains(&self.slot) {
+            return Err("Receiver slot must be 1..6".into());
+        }
+        if !(250..=60000).contains(&self.poll_ms) {
+            return Err("poll_ms must be 250..60000".into());
+        }
+        if !(50..=5000).contains(&self.timeout_ms) {
+            return Err("timeout_ms must be 50..5000".into());
+        }
+        if self.settle_ms > 5000 {
+            return Err("settle_ms must be <=5000".into());
+        }
+        if !(1..=10).contains(&self.reconnect_retry_count) {
+            return Err("retry count must be 1..10".into());
+        }
+        if !(100..=60000).contains(&self.reconnect_retry_interval_ms) {
+            return Err("retry interval must be 100..60000".into());
+        }
+        if !(250..=60000).contains(&self.offline_poll_ms) {
+            return Err("offline interval must be 250..60000".into());
+        }
         if !(1..=100).contains(&self.log_max_size_mb) || !(1..=20).contains(&self.log_max_files) {
             return Err("log size 1..100 MB, file count 1..20".into());
         }
-        if !matches!(self.log_level.as_str(), "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "OFF") {
+        if !matches!(
+            self.log_level.as_str(),
+            "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "OFF"
+        ) {
             return Err("Invalid log level".into());
         }
         desired_mode(self.baseline_mode, &self.resolution)
     }
     pub fn same_binding(&self, other: &Self) -> bool {
-        self.receiver_pid == other.receiver_pid && self.slot == other.slot
-            && self.receiver_serial == other.receiver_serial && self.baseline_mode == other.baseline_mode
+        self.receiver_pid == other.receiver_pid
+            && self.slot == other.slot
+            && self.receiver_serial == other.receiver_serial
+            && self.baseline_mode == other.baseline_mode
             && self.hid_version == other.hid_version
     }
     pub fn defaults_preserving_binding(&self) -> Self {
-        let mut c = Self::new(self.receiver_pid, self.slot, self.receiver_serial.clone(), self.baseline_mode);
+        let mut c = Self::new(
+            self.receiver_pid,
+            self.slot,
+            self.receiver_serial.clone(),
+            self.baseline_mode,
+        );
         c.hid_version = self.hid_version.clone();
         c.auto_start = self.auto_start;
         c
     }
 }
-fn backup(path: &Path) -> std::path::PathBuf { path.with_extension("toml.v01.bak") }
+fn backup(path: &Path) -> std::path::PathBuf {
+    path.with_extension("toml.v01.bak")
+}
 pub fn load(path: &Path) -> Result<Config> {
     let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let c: Config = toml::from_str(&raw).map_err(|e| e.to_string())?;
@@ -99,8 +158,14 @@ pub fn load(path: &Path) -> Result<Config> {
     if parsed.get("reconnect_retry_count").is_none() {
         let target = backup(path);
         if !target.exists() {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| e.to_string())?;
-            file.write_all(raw.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+            file.write_all(raw.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
         }
         save(path, &c)?;
     }
@@ -110,12 +175,21 @@ pub fn save(path: &Path, c: &Config) -> Result<()> {
     c.validate()?;
     let raw = toml::to_string_pretty(c).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("toml.tmp");
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all());
     drop(file);
-    if let Err(e) = result { let _ = fs::remove_file(&tmp); return Err(e.to_string()); }
-    if let Err(e) = fs::rename(&tmp, path) { let _ = fs::remove_file(&tmp); return Err(e.to_string()); }
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }
 #[cfg(test)]
@@ -128,7 +202,8 @@ mod tests {
         assert_eq!(toml::from_str::<Config>(&raw).unwrap(), c);
         c.slot = 0;
         assert!(c.validate().is_err());
-        c.slot = 1; c.reconnect_retry_count = 0;
+        c.slot = 1;
+        c.reconnect_retry_count = 0;
         assert!(c.validate().is_err());
     }
     #[test]

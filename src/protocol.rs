@@ -20,7 +20,13 @@ pub struct Client<'a, T: Transport> {
 
 impl<'a, T: Transport> Client<'a, T> {
     pub fn new(io: &'a T, slot: u8, timeout: Duration, seed: u8) -> Self {
-        Self { io, slot, timeout, next_id: 1 + seed % 15, short: false }
+        Self {
+            io,
+            slot,
+            timeout,
+            next_id: 1 + seed % 15,
+            short: false,
+        }
     }
 
     pub fn prefer_short(&mut self, enabled: bool) {
@@ -29,7 +35,9 @@ impl<'a, T: Transport> Client<'a, T> {
 
     pub fn ping(&mut self) -> Result<(u8, u8)> {
         let response = self.request(0, 1, &[0, 0, 0x5a])?;
-        if response[2] != 0x5a { return Err("Unexpected ping echo".into()); }
+        if response[2] != 0x5a {
+            return Err("Unexpected ping echo".into());
+        }
         Ok((response[0], response[1]))
     }
 
@@ -46,20 +54,34 @@ impl<'a, T: Transport> Client<'a, T> {
         let id = self.next_id;
         self.next_id = id % 15 + 1;
         let short = self.short && params.len() <= 3;
-        tx[..4].copy_from_slice(&[if short { 0x10 } else { REPORT }, self.slot, feature, function << 4 | id]);
+        tx[..4].copy_from_slice(&[
+            if short { 0x10 } else { REPORT },
+            self.slot,
+            feature,
+            function << 4 | id,
+        ]);
         tx[4..4 + params.len()].copy_from_slice(params);
         self.io.write(&tx[..if short { 7 } else { 20 }])?;
         let start = Instant::now();
         loop {
             let left = self.timeout.saturating_sub(start.elapsed());
-            if left.is_zero() { return Err("HID++ response timeout".into()); }
+            if left.is_zero() {
+                return Err("HID++ response timeout".into());
+            }
             let mut rx = [0u8; 64];
-            let n = self.io.read(&mut rx, left.as_millis().max(1).min(i32::MAX as u128) as i32)?;
-            if n < 5 || rx[1] != self.slot || !matches!(rx[0], 0x10 | REPORT) { continue; }
+            let n = self.io.read(
+                &mut rx,
+                left.as_millis().max(1).min(i32::MAX as u128) as i32,
+            )?;
+            if n < 5 || rx[1] != self.slot || !matches!(rx[0], 0x10 | REPORT) {
+                continue;
+            }
             if matches!(rx[2], 0xff | 0x8f) && n >= 6 && rx[3] == feature && rx[4] == tx[3] {
                 return Err(format!("HID++ error 0x{:02x}", rx[5]));
             }
-            if rx[2] != feature || rx[3] != tx[3] { continue; }
+            if rx[2] != feature || rx[3] != tx[3] {
+                continue;
+            }
             let mut payload = [0; 16];
             let len = (n - 4).min(16);
             payload[..len].copy_from_slice(&rx[4..4 + len]);
@@ -68,7 +90,8 @@ impl<'a, T: Transport> Client<'a, T> {
     }
 
     pub fn wheel_index(&mut self) -> Result<u8> {
-        self.feature_index(0x2121)?.ok_or_else(|| "Device lacks feature 0x2121 (HiRes Wheel)".into())
+        self.feature_index(0x2121)?
+            .ok_or_else(|| "Device lacks feature 0x2121 (HiRes Wheel)".into())
     }
 
     pub fn get_mode(&mut self, index: u8) -> Result<u8> {
@@ -78,7 +101,11 @@ impl<'a, T: Transport> Client<'a, T> {
     pub fn set_mode(&mut self, index: u8, mode: u8) -> Result<()> {
         validate_mode(mode)?;
         let existing = self.request(index, 1, &[])?;
-        self.request(index, 2, &[(existing[0] & !MASK) | mode, existing[1], existing[2]])?;
+        self.request(
+            index,
+            2,
+            &[(existing[0] & !MASK) | mode, existing[1], existing[2]],
+        )?;
         let actual = self.get_mode(index)?;
         if actual != mode {
             return Err(format!("Read-back mismatch: wanted {mode}, got {actual}"));
@@ -89,7 +116,9 @@ impl<'a, T: Transport> Client<'a, T> {
 
 pub fn validate_mode(mode: u8) -> Result<()> {
     if mode & !MASK != 0 || mode & 1 != 0 {
-        return Err("Only native HID wheel modes 0, 2, 4, 6 are supported; diversion is not allowed".into());
+        return Err(
+            "Only native HID wheel modes 0, 2, 4, 6 are supported; diversion is not allowed".into(),
+        );
     }
     Ok(())
 }
@@ -120,7 +149,10 @@ mod tests {
     }
     impl Fake {
         fn new(replies: Vec<Vec<u8>>) -> Self {
-            Self { replies: RefCell::new(replies.into()), writes: RefCell::new(vec![]) }
+            Self {
+                replies: RefCell::new(replies.into()),
+                writes: RefCell::new(vec![]),
+            }
         }
     }
     impl Transport for Fake {
@@ -157,14 +189,25 @@ mod tests {
     #[test]
     fn errors_and_unsupported_feature() {
         let fake = Fake::new(vec![vec![0x11, 1, 0xff, 0, 1, 7]]);
-        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0).wheel_index().unwrap_err().contains("0x07"));
+        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0)
+            .wheel_index()
+            .unwrap_err()
+            .contains("0x07"));
         let fake = Fake::new(vec![vec![0x11, 1, 0, 1, 0]]);
-        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0).wheel_index().is_err());
+        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0)
+            .wheel_index()
+            .is_err());
     }
     #[test]
     fn readback_mismatch_is_error() {
-        let fake = Fake::new(vec![vec![0x11, 1, 7, 0x11, 0], vec![0x11, 1, 7, 0x22, 0], vec![0x11, 1, 7, 0x13, 2]]);
-        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0).set_mode(7, 0).is_err());
+        let fake = Fake::new(vec![
+            vec![0x11, 1, 7, 0x11, 0],
+            vec![0x11, 1, 7, 0x22, 0],
+            vec![0x11, 1, 7, 0x13, 2],
+        ]);
+        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0)
+            .set_mode(7, 0)
+            .is_err());
     }
     #[test]
     fn preserve_inversion_and_disallow_diversion() {
@@ -201,6 +244,8 @@ mod tests {
     #[test]
     fn transport_failure_is_not_success() {
         let fake = Fake::new(vec![]);
-        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0).wheel_index().is_err());
+        assert!(Client::new(&fake, 1, Duration::from_millis(100), 0)
+            .wheel_index()
+            .is_err());
     }
 }
