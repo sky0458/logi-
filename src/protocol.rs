@@ -15,11 +15,27 @@ pub struct Client<'a, T: Transport> {
     slot: u8,
     timeout: Duration,
     next_id: u8,
+    short: bool,
 }
 
 impl<'a, T: Transport> Client<'a, T> {
     pub fn new(io: &'a T, slot: u8, timeout: Duration, seed: u8) -> Self {
-        Self { io, slot, timeout, next_id: 1 + seed % 15 }
+        Self { io, slot, timeout, next_id: 1 + seed % 15, short: false }
+    }
+
+    pub fn prefer_short(&mut self, enabled: bool) {
+        self.short = enabled;
+    }
+
+    pub fn ping(&mut self) -> Result<(u8, u8)> {
+        let response = self.request(0, 1, &[0, 0, 0x5a])?;
+        if response[2] != 0x5a { return Err("Unexpected ping echo".into()); }
+        Ok((response[0], response[1]))
+    }
+
+    pub fn feature_index(&mut self, feature: u16) -> Result<Option<u8>> {
+        let response = self.request(0, 0, &feature.to_be_bytes())?;
+        Ok((response[0] != 0).then_some(response[0]))
     }
 
     fn request(&mut self, feature: u8, function: u8, params: &[u8]) -> Result<[u8; 16]> {
@@ -29,9 +45,10 @@ impl<'a, T: Transport> Client<'a, T> {
         let mut tx = [0u8; 20];
         let id = self.next_id;
         self.next_id = id % 15 + 1;
-        tx[..4].copy_from_slice(&[REPORT, self.slot, feature, function << 4 | id]);
+        let short = self.short && params.len() <= 3;
+        tx[..4].copy_from_slice(&[if short { 0x10 } else { REPORT }, self.slot, feature, function << 4 | id]);
         tx[4..4 + params.len()].copy_from_slice(params);
-        self.io.write(&tx)?;
+        self.io.write(&tx[..if short { 7 } else { 20 }])?;
         let start = Instant::now();
         loop {
             let left = self.timeout.saturating_sub(start.elapsed());
@@ -51,9 +68,7 @@ impl<'a, T: Transport> Client<'a, T> {
     }
 
     pub fn wheel_index(&mut self) -> Result<u8> {
-        let result = self.request(0, 0, &[0x21, 0x21])?;
-        if result[0] == 0 { return Err("Device lacks feature 0x2121 (HiRes Wheel)".into()); }
-        Ok(result[0])
+        self.feature_index(0x2121)?.ok_or_else(|| "Device lacks feature 0x2121 (HiRes Wheel)".into())
     }
 
     pub fn get_mode(&mut self, index: u8) -> Result<u8> {
@@ -62,7 +77,8 @@ impl<'a, T: Transport> Client<'a, T> {
 
     pub fn set_mode(&mut self, index: u8, mode: u8) -> Result<()> {
         validate_mode(mode)?;
-        self.request(index, 2, &[mode])?;
+        let existing = self.request(index, 1, &[])?;
+        self.request(index, 2, &[(existing[0] & !MASK) | mode, existing[1], existing[2]])?;
         let actual = self.get_mode(index)?;
         if actual != mode {
             return Err(format!("Read-back mismatch: wanted {mode}, got {actual}"));
@@ -124,8 +140,9 @@ mod tests {
             vec![0x11, 2, 0, 1, 0x77],
             vec![0x11, 1, 0, 1, 7],
             vec![0x11, 1, 7, 0x12, 6],
-            vec![0x11, 1, 7, 0x23, 4],
-            vec![0x11, 1, 7, 0x14, 4],
+            vec![0x11, 1, 7, 0x13, 0x8e, 9, 7],
+            vec![0x11, 1, 7, 0x24, 4],
+            vec![0x11, 1, 7, 0x15, 4],
         ]);
         let mut client = Client::new(&fake, 1, Duration::from_millis(100), 0);
         let index = client.wheel_index().unwrap();
@@ -134,7 +151,7 @@ mod tests {
         client.set_mode(index, 4).unwrap();
         let sent = fake.writes.borrow();
         assert_eq!(&sent[0][..6], &[0x11, 1, 0, 1, 0x21, 0x21]);
-        assert_eq!(&sent[2][..5], &[0x11, 1, 7, 0x23, 4]);
+        assert_eq!(&sent[3][..7], &[0x11, 1, 7, 0x24, 0x8c, 9, 7]);
         assert_eq!(sent[0].len(), 20);
     }
     #[test]
@@ -146,7 +163,7 @@ mod tests {
     }
     #[test]
     fn readback_mismatch_is_error() {
-        let fake = Fake::new(vec![vec![0x11, 1, 7, 0x21, 0], vec![0x11, 1, 7, 0x12, 2]]);
+        let fake = Fake::new(vec![vec![0x11, 1, 7, 0x11, 0], vec![0x11, 1, 7, 0x22, 0], vec![0x11, 1, 7, 0x13, 2]]);
         assert!(Client::new(&fake, 1, Duration::from_millis(100), 0).set_mode(7, 0).is_err());
     }
     #[test]
@@ -164,6 +181,23 @@ mod tests {
         assert!(!should_write(0, 0, false, true));
         assert!(!should_write(0, 0, true, false));
     }
+    #[test]
+    fn short_requests_accept_long_replies_and_detect_legacy_feature() {
+        let fake = Fake::new(vec![
+            vec![0x11, 1, 0, 0x11, 2, 0, 0x5a],
+            vec![0x11, 1, 0, 2, 0],
+            vec![0x11, 1, 0, 3, 9],
+        ]);
+        let mut client = Client::new(&fake, 1, Duration::from_millis(100), 0);
+        client.prefer_short(true);
+        assert_eq!(client.ping().unwrap(), (2, 0));
+        assert_eq!(client.feature_index(0x2121).unwrap(), None);
+        assert_eq!(client.feature_index(0x2120).unwrap(), Some(9));
+        let sent = fake.writes.borrow();
+        assert_eq!(sent[0], vec![0x10, 1, 0, 0x11, 0, 0, 0x5a]);
+        assert_eq!(sent[2], vec![0x10, 1, 0, 3, 0x21, 0x20, 0]);
+    }
+
     #[test]
     fn transport_failure_is_not_success() {
         let fake = Fake::new(vec![]);

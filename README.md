@@ -2,7 +2,7 @@
 
 Rust + hidapi Windows 便携工具：针对 Logitech 鼠标从 Android Easy-Switch 回到 USB 接收器后滚动速度异常的问题，恢复事先记录的原生 HID 滚轮模式。
 
-**状态：v0.1.0 实验版。** 仅支持暴露 HID++ 2.0 HiRes Wheel (0x2121) 的设备与 FF00/0002 长报文端点；Bolt / Unifying 实际兼容性需实机确认。不是官方 Logitech 软件。
+**状态：v0.1.1 实验版。** 仅支持暴露 HID++ 2.0 HiRes Wheel (0x2121) 的设备与 FF00/0001 短报文和 FF00/0002 长报文端点；Bolt / Unifying 实际兼容性需实机确认。不是官方 Logitech 软件。
 
 ## 使用
 
@@ -36,7 +36,7 @@ Rust + hidapi Windows 便携工具：针对 Logitech 鼠标从 Android Easy-Swit
 ## 实现
 
 - Windows 自带 HID 驱动 + hidapi windows-native 后端。
-- 仅 Logitech 046d / FF00:0002 长报文端点；显式 PID、槽位和可用的接收器序列号限定写入范围，多个匹配端点时拒绝。
+- 仅 Logitech 046d / FF00:0001、FF00:0002 HID++ 端点；显式 PID、槽位和可用的接收器序列号限定写入范围，同一类型多个匹配端点时拒绝。
 - root GetFeature 动态获取 0x2121 索引，GetWheelMode 读取，SetWheelMode 恢复，并再次读回校验。
 - 轮询同时检查状态漂移，即使错过短暂断线也可能修复；目标一致时不重复写（首次/回连可强制刷新）。
 - 保留捕获时的反向滚动位，不允许 HID++ diversion，避免把原生滚动事件改送给软件。不调整 Windows 系统滚轮行数、不模拟输入、不联网。
@@ -50,3 +50,11 @@ GitHub Actions 在 windows-latest 执行 cargo test、release 构建、CLI smoke
 实机验收：正常 Windows capture；切到 Android 使用滚轮；切回 Windows 确认自动恢复；连续切换至少 20 次；快速切换、休眠唤醒、拔插接收器、其他应用共存。保留日志用于排障。
 
 协议依据：Logitech HID++ HiRes Wheel 0x2121 公开规范 https://lekensteyn.nl/files/logitech/x2121_hires_wheel.pdf ；hidapi Rust https://docs.rs/hidapi/ 。
+
+## v0.1.1：Unifying 实机诊断修复
+
+- 优联 C52B/C532：分别打开短、长 HID++ collection，优先短报文请求，同时读取两类响应；只读 feature 探测失败时允许切换长报文。禁止因失败直接盲写。
+- list 打印全部 Logitech HID collection、每个 slot 的 ping、feature 查询结果及错误。只读探测旧版 0x2120、0x2130、0x2100，不把它们当作 0x2121 写入。
+- 修复 Windows 可能返回补齐后的 HID 写入长度的问题；设置 0x2121 时保留现有模式的扩展位及后续两字节。
+- 将空字符串接收器序列号视为缺失。多个同类型端点仍拒绝自动选择；如果存在多个相同 PID 的接收器，请只保留目标设备后重新捕获。
+- 使用鼠标正常连接 Windows 时运行 logi-plus.exe list；仅根据 SUPPORTED 行执行 capture。若没有 SUPPORTED，请保存 list 完整输出（CMD: logi-plus.exe list > diagnosis.txt 2>&1）。仍需实机验证，不能保证所有 Unifying 鼠标支持 0x2121。
