@@ -33,7 +33,7 @@ jobs:
         run: |
           $exe = Resolve-Path target/x86_64-pc-windows-msvc/release/logi-plus.exe
           $p = Start-Process $exe -ArgumentList '--version' -NoNewWindow -Wait -PassThru -RedirectStandardOutput cli.txt
-          if ($p.ExitCode -ne 0 -or !(Select-String -Path cli.txt -Pattern 'Logi\+ 0.2.0')) { throw 'CLI version output failed' }
+          if ($p.ExitCode -ne 0 -or !(Select-String -Path cli.txt -Pattern 'Logi\+ 0.2.1')) { throw 'CLI version output failed' }
           $p = Start-Process $exe -ArgumentList '--gui-smoke' -PassThru
           if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'GUI smoke timed out' }
           if ($p.ExitCode -ne 0) { throw 'GUI smoke failed' }

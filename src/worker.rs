@@ -1,6 +1,8 @@
 use crate::{
     config::{self, Config},
     device::{Candidate, Session},
+    device_notification::Registration,
+    scheduler::{FastRetry, Signal, Trigger},
     logging::{now, Logger},
     monitor::{Monitor, Phase},
     platform,
@@ -8,9 +10,9 @@ use crate::{
 };
 use std::{
     path::PathBuf,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    sync::{Arc, mpsc::{self, Receiver, RecvTimeoutError, Sender}},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub enum Command {
@@ -21,6 +23,7 @@ pub enum Command {
     Pause,
     Fix,
     Stop,
+    DeviceChanged,
 }
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -47,9 +50,10 @@ impl Worker {
     pub fn start(path: PathBuf, console: bool, override_dry: bool) -> Result<Self> {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
+        let signal = Arc::new(Signal::new(tx.clone()));
         let join = thread::Builder::new()
             .name("logi-hid-worker".into())
-            .spawn(move || run(path, console, override_dry, commands, events))
+            .spawn(move || run(path, console, override_dry, commands, events, signal))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
@@ -83,6 +87,9 @@ struct Runtime {
     last_notice: u64,
     last_log_error: bool,
     startup_ok: Option<bool>,
+    signal: Arc<Signal>,
+    registration: Option<Registration>,
+    retry: Option<FastRetry>,
 }
 impl Runtime {
     fn emit(&self, event: Event) {
@@ -167,6 +174,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|old| !old.auto_repair_enabled && c.auto_repair_enabled);
         self.config = Some(c.clone());
+        self.configure_events();
         if reset {
             self.session.reset();
             self.state.online = false;
@@ -204,8 +212,50 @@ impl Runtime {
         self.log("INFO", "Confirmed normal wheel state captured");
         Ok(())
     }
-    fn probe(&mut self, manual: bool) {
-        let Some(c) = self.config.clone() else {
+    fn configure_events(&mut self) {
+        let pid = self.config.as_ref().filter(|c| c.detection_mode == "hybrid" && c.usb_event_enabled).map_or(0, |c| c.receiver_pid);
+        self.signal.set_pid(pid);
+        if pid == 0 {
+            self.registration = None;
+            self.retry = None;
+        } else if self.registration.is_none() {
+            match Registration::register(self.signal.clone()) {
+                Ok(reg) => { self.registration = Some(reg); self.log("INFO", "USB_EVENT listener registered"); }
+                Err(e) => self.log("WARN", &format!("USB_EVENT unavailable; polling fallback: {e}")),
+            }
+        }
+    }
+    fn device_changed(&mut self, trigger: Trigger) {
+        self.retry = None;
+        self.session.reset();
+        self.state.expected_offline(format!("{} {:?}", trigger.kind.label(), trigger.kind));
+        self.log("INFO", &format!("{} {:?} generation={} wake_ms={} merged={}", trigger.kind.label(),trigger.kind,trigger.generation,trigger.at.elapsed().as_millis(),self.signal.merged()));
+        if let Some(c) = self.config.as_ref() {
+            if trigger.kind.arrival() && c.auto_repair_enabled {
+                self.retry = Some(FastRetry::new(trigger, c.fast_retry_budget_ms));
+            }
+        }
+        if self.config.as_ref().is_some_and(|c| !c.auto_repair_enabled) { self.state.phase = Phase::Paused; }
+        self.snapshot();
+    }
+    fn attempt_event(&mut self) {
+        let Some(mut retry) = self.retry.take() else { return; };
+        if retry.trigger.generation != self.signal.generation() || Instant::now() >= retry.deadline { return; }
+        let Some(c) = self.config.as_ref() else { return; };
+        if !c.auto_repair_enabled { return; }
+        let delays = c.fast_retry_delays_ms.clone();
+        self.probe_inner(false, Some((retry.trigger, retry.deadline)));
+        if self.state.online {
+            self.log("INFO", &format!("{} generation={} event_to_verified_ms={}",retry.trigger.kind.label(),retry.trigger.generation,retry.trigger.at.elapsed().as_millis()));
+        } else if retry.trigger.generation == self.signal.generation() && retry.advance(&delays) {
+            self.retry = Some(retry);
+        } else {
+            self.log("INFO", "Fast retry budget exhausted or connection superseded; polling fallback");
+        }
+    }
+    fn probe(&mut self, manual: bool) { self.probe_inner(manual, None); }
+    fn probe_inner(&mut self, manual: bool, event: Option<(Trigger, Instant)>) {
+        let Some(mut c) = self.config.clone() else {
             return;
         };
         if !c.auto_repair_enabled && !manual {
@@ -219,7 +269,14 @@ impl Runtime {
             self.snapshot();
         }
         let dry = self.override_dry || c.dry_run;
-        match self.session.probe(&c, reconnect, manual, dry) {
+        let start = Instant::now();
+        let generation = event.map_or_else(|| self.signal.generation(), |(t,_)| t.generation);
+        let signal = self.signal.clone();
+        if event.is_some() { c.settle_ms = 0; c.timeout_ms = c.timeout_ms.min(c.event_probe_timeout_ms); }
+        let result = self.session.probe_guarded(&c,reconnect,manual,dry,event.map(|(_,deadline)|deadline), &|| signal.generation() == generation);
+        if signal.generation() != generation { self.session.reset(); return; }
+        if event.is_some() { self.log("DEBUG", &format!("event_probe_ms={} success={}",start.elapsed().as_millis(),result.is_ok())); }
+        match result {
             Ok(o) => {
                 if reconnect {
                     self.message = "Device reachable".into();
@@ -279,6 +336,7 @@ fn run(
     override_dry: bool,
     commands: Receiver<Command>,
     events: Sender<Event>,
+    signal: Arc<Signal>,
 ) {
     let dir = path
         .parent()
@@ -297,6 +355,9 @@ fn run(
         last_notice: 0,
         last_log_error: false,
         startup_ok: None,
+        signal,
+        registration: None,
+        retry: None,
     };
     if r.path.exists() {
         match config::load(&r.path) {
@@ -312,28 +373,35 @@ fn run(
             Err(e) => r.error(format!("Invalid configuration: {e}")),
         }
     }
+    r.configure_events();
     if r.config.is_none() {
         r.scan();
     } else {
         r.probe(false);
     }
     loop {
-        let wait = r
+        let mut wait = r
             .config
             .as_ref()
             .map(|c| r.state.delay(c))
             .unwrap_or(Duration::from_secs(60));
+        if let Some(retry) = &r.retry { wait = wait.min(retry.due().saturating_duration_since(Instant::now())); }
         let command = match commands.recv_timeout(wait) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => {
-                r.probe(false);
+                if r.retry.is_some() { r.attempt_event(); } else { r.probe(false); }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let result = match command {
             Command::Stop => break,
+            Command::DeviceChanged => {
+                if let Some(t) = r.signal.take() { r.device_changed(t); }
+                Ok(())
+            }
             Command::Scan => {
+                r.retry = None;
                 r.scan();
                 Ok(())
             }
@@ -357,6 +425,7 @@ fn run(
                 None => Err("No bound device".into()),
             },
             Command::Fix => {
+                r.retry = None;
                 r.probe(true);
                 Ok(())
             }

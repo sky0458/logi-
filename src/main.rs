@@ -1,6 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod config;
 #[cfg(windows)]
+mod device_notification;
+#[cfg(windows)]
+mod scheduler;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod device;

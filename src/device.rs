@@ -113,8 +113,10 @@ fn wheel_client<'a>(
     slot: u8,
     timeout: Duration,
     seed: u8,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(Client<'a, Hid>, u8)> {
     let mut c = Client::new(device, slot, timeout, seed);
+    c.set_deadline(deadline);
     c.prefer_short(device.prefer_short());
     match c.wheel_index() {
         Ok(index) => Ok((c, index)),
@@ -217,7 +219,7 @@ impl Session {
                 }
             };
             for slot in 1..=6 {
-                let result = wheel_client(&device, slot, Duration::from_millis(650), slot)
+                let result = wheel_client(&device, slot, Duration::from_millis(650), slot, None)
                     .and_then(|(mut c, index)| {
                         let mode = c.get_mode(index)?;
                         let version = c.ping().ok();
@@ -257,6 +259,7 @@ impl Session {
             config.slot,
             Duration::from_millis(config.timeout_ms),
             0,
+            None,
         )?;
         let mode = c.get_mode(index)?;
         protocol::validate_mode(mode)?;
@@ -275,7 +278,10 @@ impl Session {
         manual: bool,
         dry_run: bool,
     ) -> std::result::Result<Observation, ProbeError> {
-        let result = self.probe_inner(config, reconnect, manual, dry_run);
+        self.probe_guarded(config, reconnect, manual, dry_run, None, &|| true)
+    }
+    pub fn probe_guarded(&mut self, config: &Config, reconnect: bool, manual: bool, dry_run: bool, deadline: Option<std::time::Instant>, valid: &dyn Fn() -> bool) -> std::result::Result<Observation, ProbeError> {
+        let result = self.probe_inner(config, reconnect, manual, dry_run, deadline, valid);
         if result.is_err() {
             self.reset();
         }
@@ -287,6 +293,8 @@ impl Session {
         reconnect: bool,
         manual: bool,
         dry_run: bool,
+        deadline: Option<std::time::Instant>,
+        valid: &dyn Fn() -> bool,
     ) -> std::result::Result<Observation, ProbeError> {
         if self.device.is_none() {
             let api = self.api().map_err(ProbeError::offline)?;
@@ -305,6 +313,7 @@ impl Session {
             config.slot,
             Duration::from_millis(config.timeout_ms),
             self.seed,
+            deadline,
         )
         .map_err(ProbeError::offline)?;
         if reconnect && config.settle_ms > 0 {
@@ -312,12 +321,13 @@ impl Session {
             index = c.wheel_index().map_err(ProbeError::offline)?;
         }
         let current = c.get_mode(index).map_err(ProbeError::offline)?;
+        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
         let desired = config.validate().map_err(ProbeError::offline)?;
         let write = manual
             || protocol::should_write(current, desired, reconnect, config.force_on_reconnect);
         let applied = write && !dry_run;
         if applied {
-            c.set_mode(index, desired).map_err(|message| ProbeError {
+            c.set_mode_guarded(index, desired, valid).map_err(|message| ProbeError {
                 message,
                 attempted: true,
             })?;

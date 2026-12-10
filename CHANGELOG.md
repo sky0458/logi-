@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 — development candidate
+
+- Immediate USB HID arrival/removal notification and generation-aware event scheduling.
+- Fast retries without mandatory settle delay; polling fallback retained.
+- Windows 11 tray registration, version 4 callbacks, Explorer restart recovery and visible fallback.
+
+
 ## 0.2.0 — development candidate
 
 - Native Win32 tray and control panel with device discovery, confirmed capture and tuning controls.

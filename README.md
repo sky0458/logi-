@@ -1,4 +1,4 @@
-# Logi+ v0.2.0 — development candidate
+# Logi+ v0.2.1 — development candidate
 
 Windows 10/11 x64 便携式滚轮恢复工具（Rust + hidapi + Win32）。不是 Logitech 官方软件。
 
@@ -33,3 +33,7 @@ GUI 子系统 EXE，显式 CLI 自动连接父控制台，保留重定向句柄�
 Windows CI 执行单元测试、lint、fmt、release 编译及 CLI/GUI 启停 smoke。GUI smoke 不操作真实 HID。正式发布前必须完成 Android/Windows 连续切换、Hub 拔插、休眠唤醒、旧配置迁移、单实例、开机启动、24 小时资源占用实机验证。当前不保证 20MB 内存或 2 秒回连目标；未提供多鼠标同时修复。功能性 CI 不等同于硬件验收。
 
 协议依据：https://lekensteyn.nl/files/logitech/x2121_hires_wheel.pdf
+
+## 0.2.1 event-driven USB and tray
+
+USB HID arrival/removal via CM_Register_Notification wakes the worker immediately, without waiting for the configured poll interval. Event path skips fixed settle delay and retries within the fast retry budget. Polling remains active for fallback. Set detection_mode="polling" to opt out. Windows 11 tray uses notification version 4, an opaque high-contrast icon, re-registers after TaskbarCreated and retries failed registration. The shell may still place the icon in its overflow area; user visibility preference is respected.

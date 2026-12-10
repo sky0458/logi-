@@ -13,6 +13,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
+            NIM_SETVERSION, NOTIFYICON_VERSION_4, NIF_SHOWTIP, NIN_SELECT, NIN_KEYSELECT,
             ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
             NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         },
@@ -70,6 +71,9 @@ struct Ui {
     message: String,
     tray: NOTIFYICONDATAW,
     has_tray: bool,
+    tray_v4: bool,
+    taskbar_created: u32,
+    tray_retry_at: std::time::Instant,
     smoke: bool,
     settings_loaded: bool,
 }
@@ -173,30 +177,30 @@ fn show(hwnd: HWND) {
     }
 }
 fn original_icon() -> isize {
-    // Monochrome original mouse outline with a center wheel. Transparent exterior.
-    let rows: [u16; 16] = [
-        0, 0x07e0, 0x0ff0, 0x1818, 0x1188, 0x1188, 0x1818, 0x1ff8, 0x1008, 0x1008, 0x1008, 0x1008,
-        0x1818, 0x0ff0, 0x07e0, 0,
-    ];
+    // Opaque high-contrast blue mouse on transparent background. CreateIcon
+    // accepts a 32-bit BGRA XOR bitmap and a word-aligned AND mask.
+    let rows: [u16; 16] = [0,0x07e0,0x0ff0,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x0ff0,0x07e0,0];
     let mut and = [0xffu8; 32];
-    let mut xor = [0u8; 32];
-    for (i, row) in rows.iter().enumerate() {
-        let b = row.to_be_bytes();
-        xor[2 * i] = b[0];
-        xor[2 * i + 1] = b[1];
-        and[2 * i] = !b[0];
-        and[2 * i + 1] = !b[1];
+    let mut xor = [0u8; 16*16*4];
+    for (y,row) in rows.iter().enumerate() {
+        for x in 0..16 {
+            if row & (0x8000 >> x) != 0 {
+                let offset = (y*16+x)*4;
+                let light = (x==7||x==8) && (3..=7).contains(&y);
+                xor[offset..offset+4].copy_from_slice(if light { &[255,255,255,255] } else { &[240,140,36,255] });
+                and[y*2+x/8] &= !(0x80 >> (x%8));
+            }
+        }
     }
+    unsafe { CreateIcon(GetModuleHandleW(null()),16,16,1,32,and.as_ptr(),xor.as_ptr()) }
+}
+fn add_tray(tray: &mut NOTIFYICONDATAW) -> (bool,bool) {
+    tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    // SAFETY: HWND and icon live until the UI message loop is destroyed.
     unsafe {
-        CreateIcon(
-            GetModuleHandleW(null()),
-            16,
-            16,
-            1,
-            1,
-            and.as_ptr(),
-            xor.as_ptr(),
-        )
+        if Shell_NotifyIconW(NIM_ADD,tray)==0 { return (false,false); }
+        tray.Anonymous.uVersion=NOTIFYICON_VERSION_4;
+        (true, Shell_NotifyIconW(NIM_SETVERSION,tray)!=0)
     }
 }
 fn copy_wide(target: &mut [u16], value: &str) {
@@ -318,10 +322,17 @@ impl Ui {
             .map(|s| format!("Logi+ — {:?}", s.monitor.phase))
             .unwrap_or_else(|| "Logi+ — initializing".into());
         copy_wide(&mut self.tray.szTip, &state);
-        self.tray.uFlags = NIF_TIP;
+        self.tray.uFlags = NIF_TIP | NIF_SHOWTIP;
         unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &self.tray);
+            if Shell_NotifyIconW(NIM_MODIFY, &self.tray) == 0 { self.has_tray = false; }
         }
+    }
+    fn restore_tray(&mut self) {
+        let (ok,v4)=add_tray(&mut self.tray);
+        self.has_tray=ok;
+        self.tray_v4=v4;
+        self.tray_retry_at=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        if !ok { show(self.hwnd); }
     }
     fn tick(&mut self) {
         if self.smoke {
@@ -330,6 +341,7 @@ impl Ui {
             }
             return;
         }
+        if !self.has_tray && std::time::Instant::now() >= self.tray_retry_at { self.restore_tray(); }
         loop {
             let event = self.worker.as_ref().and_then(|w| w.rx.try_recv().ok());
             match event {
@@ -550,6 +562,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         let Some(ui) = state.as_mut() else {
             return false;
         };
+        if msg != 0 && msg == ui.taskbar_created {
+            ui.has_tray = false;
+            ui.restore_tray();
+            return true;
+        }
         match msg {
             WM_CLOSE => {
                 if ui.has_tray {
@@ -568,9 +585,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 true
             }
             TRAY_MSG => {
-                match l as u32 {
-                    WM_LBUTTONDBLCLK => show(hwnd),
-                    WM_RBUTTONUP => ui.menu(),
+                let code = if ui.tray_v4 { (l as u32) & 0xffff } else { l as u32 };
+                match code {
+                    WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => show(hwnd),
+                    WM_CONTEXTMENU => ui.menu(),
+                    WM_RBUTTONUP if !ui.tray_v4 => ui.menu(),
                     _ => {}
                 }
                 true
@@ -590,7 +609,9 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let name = wide(platform::CLASS);
-        let icon = original_icon();
+        let owned_icon = original_icon();
+        let icon = if owned_icon != 0 { owned_icon } else { LoadIconW(0, IDI_APPLICATION) };
+        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
@@ -604,8 +625,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
             lpszClassName: name.as_ptr(),
         };
         if RegisterClassW(&class) == 0 {
-            if icon != 0 {
-                DestroyIcon(icon);
+            if owned_icon != 0 {
+                DestroyIcon(owned_icon);
             }
             return Err("RegisterClassW failed".into());
         }
@@ -624,8 +645,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
             null(),
         );
         if hwnd == 0 {
-            if icon != 0 {
-                DestroyIcon(icon);
+            if owned_icon != 0 {
+                DestroyIcon(owned_icon);
             }
             return Err("CreateWindowExW failed".into());
         }
@@ -706,8 +727,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         );
         if status == 0 || devices == 0 || edits.contains(&0) || checks.contains(&0) {
             DestroyWindow(hwnd);
-            if icon != 0 {
-                DestroyIcon(icon);
+            if owned_icon != 0 {
+                DestroyIcon(owned_icon);
             }
             return Err("Unable to create GUI controls".into());
         }
@@ -719,7 +740,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         tray.uCallbackMessage = TRAY_MSG;
         tray.hIcon = icon;
         copy_wide(&mut tray.szTip, "Logi+");
-        let has_tray = Shell_NotifyIconW(NIM_ADD, &tray) != 0;
+        let (has_tray, tray_v4) = add_tray(&mut tray);
         let initial_visible = !path.exists();
         let worker = if smoke {
             None
@@ -731,8 +752,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                         Shell_NotifyIconW(NIM_DELETE, &tray);
                     }
                     DestroyWindow(hwnd);
-                    if icon != 0 {
-                        DestroyIcon(icon);
+                    if owned_icon != 0 {
+                        DestroyIcon(owned_icon);
                     }
                     return Err(e);
                 }
@@ -753,6 +774,9 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 message: "Initializing...".into(),
                 tray,
                 has_tray,
+                tray_v4,
+                taskbar_created,
+                tray_retry_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
                 smoke,
                 settings_loaded: false,
             })
@@ -783,8 +807,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 }
             }
         });
-        if icon != 0 {
-            DestroyIcon(icon);
+        if owned_icon != 0 {
+            DestroyIcon(owned_icon);
         }
         if timer_failed {
             Err("Unable to initialize GUI timer".into())

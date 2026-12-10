@@ -2,6 +2,10 @@ use crate::protocol::{desired_mode, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
+fn detection_mode() -> String { "hybrid".into() }
+fn event_budget() -> u64 { 1500 }
+fn event_timeout() -> u64 { 150 }
+fn fast_delays() -> Vec<u64> { vec![25, 50, 100, 200] }
 fn yes() -> bool {
     true
 }
@@ -63,6 +67,18 @@ pub struct Config {
     pub notify_failure: bool,
     #[serde(default)]
     pub notify_success: bool,
+    #[serde(default = "detection_mode")]
+    pub detection_mode: String,
+    #[serde(default = "yes")]
+    pub usb_event_enabled: bool,
+    #[serde(default = "yes")]
+    pub hidpp_event_enabled: bool,
+    #[serde(default = "event_budget")]
+    pub fast_retry_budget_ms: u64,
+    #[serde(default = "event_timeout")]
+    pub event_probe_timeout_ms: u64,
+    #[serde(default = "fast_delays")]
+    pub fast_retry_delays_ms: Vec<u64>,
 }
 impl Config {
     pub fn new(pid: u16, slot: u8, serial: Option<String>, baseline_mode: u8) -> Self {
@@ -90,6 +106,12 @@ impl Config {
             log_max_files: log_files(),
             notify_failure: false,
             notify_success: false,
+            detection_mode: detection_mode(),
+            usb_event_enabled: true,
+            hidpp_event_enabled: true,
+            fast_retry_budget_ms: event_budget(),
+            event_probe_timeout_ms: event_timeout(),
+            fast_retry_delays_ms: fast_delays(),
         }
     }
     pub fn validate(&self) -> Result<u8> {
@@ -125,6 +147,12 @@ impl Config {
             "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE" | "OFF"
         ) {
             return Err("Invalid log level".into());
+        }
+        if !matches!(self.detection_mode.as_str(), "hybrid" | "polling") {
+            return Err("Detection mode must be hybrid or polling".into());
+        }
+        if !(100..=10000).contains(&self.fast_retry_budget_ms) || !(50..=1000).contains(&self.event_probe_timeout_ms) || self.fast_retry_delays_ms.len() > 8 || self.fast_retry_delays_ms.iter().any(|d| !(5..=2000).contains(d)) {
+            return Err("Invalid event retry settings".into());
         }
         desired_mode(self.baseline_mode, &self.resolution)
     }
