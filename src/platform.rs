@@ -3,6 +3,8 @@ use std::{
     env,
     ffi::c_void,
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HANDLE},
@@ -19,7 +21,8 @@ use windows_sys::Win32::{
         Threading::CreateMutexW,
     },
     UI::WindowsAndMessaging::{
-        FindWindowW, MessageBoxW, PostMessageW, MB_ICONERROR, MB_OK, WM_APP,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        MessageBoxW, SendMessageTimeoutW, MB_ICONERROR, MB_OK, SMTO_ABORTIFHUNG, WM_APP,
     },
 };
 pub const CLASS: &str = "LogiPlus.ControlPanel.v020";
@@ -45,12 +48,32 @@ impl Instance {
             Ok(Some(Self(h)))
         }
     }
-    pub fn show_existing() {
-        unsafe {
-            let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
+    pub fn show_existing() -> Result<()> {
+        let class = wide(CLASS);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // The existing process may still be creating its top-level window.
+            let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
             if hwnd != 0 {
-                PostMessageW(hwnd, SHOW_WINDOW, 0, 0);
+                let mut pid = 0;
+                let mut result = 0usize;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid != 0 {
+                        AllowSetForegroundWindow(pid);
+                    }
+                    if SendMessageTimeoutW(
+                        hwnd, SHOW_WINDOW, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut result,
+                    ) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                        return Ok(());
+                    }
+                }
+                return Err("Logi+ is already running, but its control panel did not open. Close the existing instance (including watch/dry-run) and launch again.".into());
             }
+            if Instant::now() >= deadline {
+                return Err("Logi+ is already running without a control panel. Close the existing watch/dry-run or older Logi+ instance in Task Manager and launch again.".into());
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -92,7 +115,7 @@ const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const NAME: &str = "LogiPlus";
 fn startup_command() -> Result<String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
-    Ok(format!("\"{}\" gui", exe.display()))
+    Ok(format!("\"{}\" --background", exe.display()))
 }
 pub fn set_autostart(enabled: bool) -> Result<()> {
     let key = wide(RUN);

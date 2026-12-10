@@ -19,7 +19,7 @@ pub fn default_config() -> Result<PathBuf> {
         .join("logi-plus.toml"))
 }
 fn usage() {
-    println!("Logi+ {}\n  gui (default)\n  list\n  capture <hex PID> <slot> [config-path]\n  watch [config-path]\n  dry-run [config-path]\n  fix [config-path]\n  status\n  --version\n  help",env!("CARGO_PKG_VERSION"));
+    println!("Logi+ {}\n  gui (default, opens control panel)\n  --background (login startup)\n  list\n  capture <hex PID> <slot> [config-path]\n  watch [config-path]\n  dry-run [config-path]\n  fix [config-path]\n  status\n  --version\n  help",env!("CARGO_PKG_VERSION"));
 }
 fn path_arg(args: &[String], i: usize) -> Result<PathBuf> {
     args.get(i)
@@ -67,7 +67,9 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let Some(_instance) = Instance::acquire()? else {
         if cmd == "gui" {
-            Instance::show_existing();
+            return Instance::show_existing();
+        }
+        if cmd == "--background" && args.len() == 1 {
             return Ok(());
         }
         return Err(
@@ -76,8 +78,9 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     };
     match cmd {
-        "gui" if args.len() <= 1 => desktop::run(default_config()?, false),
-        "--gui-smoke" if args.len() == 1 => desktop::run(default_config()?, true),
+        "gui" if args.len() <= 1 => desktop::run(default_config()?, false, false),
+        "--background" if args.len() == 1 => desktop::run(default_config()?, false, true),
+        "--gui-smoke" if args.len() == 1 => desktop::run(default_config()?, true, false),
         "list" if args.len() == 1 => {
             let devices = Session::new().scan(true)?;
             println!("{} supported device(s)", devices.len());

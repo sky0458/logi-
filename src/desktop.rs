@@ -82,7 +82,9 @@ struct Ui {
     tray_retry_at: std::time::Instant,
     last_tray_report: Option<(bool, bool)>,
     smoke: bool,
+    background: bool,
     settings_loaded: bool,
+    smoke_passed: bool,
 }
 thread_local! { static UI:RefCell<Option<Ui>>=const { RefCell::new(None) }; }
 
@@ -180,6 +182,7 @@ fn age(t: Option<u64>) -> String {
 fn show(hwnd: HWND) {
     unsafe {
         ShowWindow(hwnd, SW_RESTORE);
+        ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
 }
@@ -392,7 +395,15 @@ impl Ui {
     }
     fn tick(&mut self) {
         if self.smoke {
+            // Verify actual window visibility and reopen through the same public
+            // message used by the duplicate-instance path. No HID access.
             unsafe {
+                let visible = IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
+                ShowWindow(self.hwnd, SW_HIDE);
+                let hidden = IsWindowVisible(self.hwnd) == 0;
+                SendMessageW(self.hwnd, platform::SHOW_WINDOW, 0, 0);
+                self.smoke_passed = visible && hidden
+                    && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
                 DestroyWindow(self.hwnd);
             }
             return;
@@ -407,7 +418,7 @@ impl Ui {
                 Some(Event::Settings(c, initial)) => {
                     let visible = !c.start_minimized;
                     self.set_settings(*c);
-                    if initial && !self.settings_loaded && (visible || !self.has_tray) {
+                    if initial && !self.settings_loaded && (!self.background || visible || !self.has_tray) {
                         show(self.hwnd);
                     }
                     self.settings_loaded = true;
@@ -460,6 +471,7 @@ impl Ui {
                 }
                 Some(Event::Stopped) => {
                     self.message = "Worker stopped".into();
+                    show(self.hwnd);
                 }
                 None => break,
             }
@@ -631,7 +643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 if ui.has_tray {
                     ShowWindow(hwnd, SW_HIDE);
                 } else {
-                    DestroyWindow(hwnd);
+                    ShowWindow(hwnd, SW_MINIMIZE);
                 }
                 true
             }
@@ -666,7 +678,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         DefWindowProcW(hwnd, msg, w, l)
     }
 }
-pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
+pub fn run(path: PathBuf, smoke: bool, background: bool) -> Result<()> {
     // Window and child controls are only accessed from this GUI thread. Worker
     // communicates via owned channel messages; no HID or file operations in callbacks.
     unsafe {
@@ -698,7 +710,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
             return Err("RegisterClassW failed".into());
         }
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_APPWINDOW,
             name.as_ptr(),
             wide("Logi+ — Wheel Recovery").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -786,7 +798,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         button(hwnd, "Exit", 585, 625, 120, EXIT);
         label(
             hwnd,
-            "Normal close hides the panel. Exit stops HID monitoring. No network.",
+            "Close hides to tray, or minimizes if tray is unavailable. Exit stops monitoring.",
             15,
             668,
             690,
@@ -805,10 +817,13 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         tray.uID = 1;
         tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         tray.uCallbackMessage = TRAY_MSG;
-        tray.hIcon = icon;
+        // Avoid custom bitmap transparency/format ambiguity on Windows 11 Shell.
+        // The custom mouse icon remains the window icon; stock icon is shared.
+        tray.hIcon = LoadIconW(0, IDI_APPLICATION);
+        if tray.hIcon == 0 { tray.hIcon = icon; }
         copy_wide(&mut tray.szTip, "Logi+");
         let (has_tray, tray_v4) = add_tray(&mut tray);
-        let initial_visible = !path.exists();
+        let initial_visible = !background || !path.exists();
         let worker = if smoke {
             None
         } else {
@@ -846,10 +861,12 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 tray_retry_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
                 last_tray_report: None,
                 smoke,
+                background,
                 settings_loaded: false,
+                smoke_passed: false,
             })
         });
-        if !smoke && (initial_visible || !has_tray) {
+        if smoke || initial_visible || !has_tray {
             show(hwnd);
         }
         let timer_failed = SetTimer(hwnd, TIMER, if smoke { 100 } else { 250 }, None) == 0;
@@ -865,7 +882,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         };
-        UI.with(|slot| {
+        let smoke_passed = UI.with(|slot| {
             if let Some(mut ui) = slot.borrow_mut().take() {
                 if ui.has_tray {
                     Shell_NotifyIconW(NIM_DELETE, &ui.tray);
@@ -873,6 +890,9 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 if let Some(worker) = ui.worker.as_mut() {
                     worker.stop();
                 }
+                ui.smoke_passed
+            } else {
+                false
             }
         });
         if owned_icon != 0 {
@@ -880,6 +900,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         }
         if timer_failed {
             Err("Unable to initialize GUI timer".into())
+        } else if smoke && !smoke_passed {
+            Err("GUI smoke failed: show, hide or reopen did not work".into())
         } else if result < 0 {
             Err("Windows message loop failed".into())
         } else {

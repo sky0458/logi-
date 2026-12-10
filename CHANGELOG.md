@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 — Windows desktop accessibility hotfix
+
+- Manual launch always opens the panel; background startup is explicit.
+- Duplicate launch verifies existing window response and visibility, or reports an actionable error.
+- Tray uses a system stock icon; failed tray registration retains taskbar access.
+- GUI smoke verifies show/hide/reopen, rather than only process exit.
+- HID++ and event-driven repair logic unchanged.
+
+
 ## 0.2.1 — development candidate
 
 - Immediate USB HID arrival/removal notification and generation-aware event scheduling.

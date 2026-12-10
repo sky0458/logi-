@@ -29,7 +29,7 @@ fn main() {
         let gui = args.is_empty()
             || args
                 .first()
-                .is_some_and(|s| s == "gui" || s == "--gui-smoke");
+                .is_some_and(|s| s == "gui" || s == "--background");
         if !gui {
             platform::attach_console();
         }
