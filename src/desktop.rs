@@ -312,7 +312,12 @@ impl Ui {
         c.log_enabled = checked(self.checks[5]);
         c.notify_failure = checked(self.checks[6]);
         c.notify_success = checked(self.checks[7]);
-        c.detection_mode = if checked(self.checks[8]) { "hybrid" } else { "polling" }.into();
+        c.detection_mode = if checked(self.checks[8]) {
+            "hybrid"
+        } else {
+            "polling"
+        }
+        .into();
         c.usb_event_enabled = checked(self.checks[9]);
         c.hidpp_event_enabled = checked(self.checks[10]);
         c.event_probe_timeout_ms = num(10)?;
@@ -379,7 +384,10 @@ impl Ui {
         let status = (self.has_tray, self.tray_v4);
         if self.last_tray_report != Some(status) {
             self.last_tray_report = Some(status);
-            self.send(Command::TrayStatus { registered: status.0, version4: status.1 });
+            self.send(Command::TrayStatus {
+                registered: status.0,
+                version4: status.1,
+            });
         }
     }
     fn tick(&mut self) {

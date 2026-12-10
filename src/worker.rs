@@ -3,11 +3,11 @@ use crate::{
     device::{Candidate, Session},
     device_notification::Registration,
     logging::{now, Logger},
+    metrics::Metrics,
     monitor::{Monitor, Phase},
     platform,
     protocol::Result,
     scheduler::{FastRetry, Kind, Signal, Trigger},
-    metrics::Metrics,
 };
 use std::{
     path::PathBuf,
@@ -117,7 +117,12 @@ impl Runtime {
         let usb = self.registration.is_some();
         let wireless = self.session.wireless_active();
         let mode = if usb || wireless { "HYBRID" } else { "POLLING" };
-        format!("{mode} USB={} HID++={} | {}", usb, wireless, self.metrics.summary())
+        format!(
+            "{mode} USB={} HID++={} | {}",
+            usb,
+            wireless,
+            self.metrics.summary()
+        )
     }
     fn log(&mut self, level: &str, message: &str) {
         match self.log.write(self.config.as_ref(), level, message) {
@@ -259,7 +264,10 @@ impl Runtime {
                 }
                 Err(e) => {
                     self.metrics.subscription_failures += 1;
-                    self.log("WARN", &format!("USB_EVENT unavailable; polling fallback: {e}"));
+                    self.log(
+                        "WARN",
+                        &format!("USB_EVENT unavailable; polling fallback: {e}"),
+                    );
                 }
             }
         }
@@ -279,7 +287,10 @@ impl Runtime {
             ),
             Some(Err(e)) => {
                 self.metrics.subscription_failures += 1;
-                self.log("WARN", &format!("HIDPP_EVENT unavailable; polling fallback: {e}"));
+                self.log(
+                    "WARN",
+                    &format!("HIDPP_EVENT unavailable; polling fallback: {e}"),
+                );
             }
             None => {}
         }
@@ -337,8 +348,13 @@ impl Runtime {
         if self.state.online && retry.trigger.generation == self.signal.generation() {
             let verified = self.state.successes > writes;
             let elapsed = retry.trigger.at.elapsed();
-            self.metrics.completed(retry.trigger.kind.label(), elapsed, verified);
-            let outcome = if verified { "verified" } else { "ready_no_write" };
+            self.metrics
+                .completed(retry.trigger.kind.label(), elapsed, verified);
+            let outcome = if verified {
+                "verified"
+            } else {
+                "ready_no_write"
+            };
             self.log(
                 "INFO",
                 &format!(
@@ -422,7 +438,13 @@ impl Runtime {
                     if event.is_none() {
                         let source = if manual { "MANUAL" } else { "POLL_FALLBACK" };
                         self.metrics.completed(source, start.elapsed(), true);
-                        self.log("INFO", &format!("{source} outcome=verified probe_ms={}", start.elapsed().as_millis()));
+                        self.log(
+                            "INFO",
+                            &format!(
+                                "{source} outcome=verified probe_ms={}",
+                                start.elapsed().as_millis()
+                            ),
+                        );
                     }
                     self.message = format!(
                         "Restored and verified: mode {} -> {}",
@@ -580,8 +602,14 @@ fn run(
                     r.install(*c, false, false)
                 }
             }
-            Command::TrayStatus { registered, version4 } => {
-                r.log("INFO", &format!("TRAY registered={registered} version4={version4}"));
+            Command::TrayStatus {
+                registered,
+                version4,
+            } => {
+                r.log(
+                    "INFO",
+                    &format!("TRAY registered={registered} version4={version4}"),
+                );
                 Ok(())
             }
             Command::Pause => match r.config.clone() {

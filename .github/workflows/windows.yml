@@ -22,17 +22,11 @@ jobs:
         run: cargo +stable metadata --locked --format-version 1 --no-deps
       - name: Format check
         id: fmt
-        continue-on-error: true
         run: cargo +stable fmt --all -- --check
       - name: Lint
-        id: lint
-        continue-on-error: true
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         run: cargo +stable test --locked --all-targets
-      - name: Enforce quality gates
-        run: |
-          if ('${{ steps.fmt.outcome }}' -ne 'success' -or '${{ steps.lint.outcome }}' -ne 'success') { throw 'Formatting or lint gate failed' }
       - name: Build release
         run: cargo +stable build --locked --release --target x86_64-pc-windows-msvc
       - name: CLI and GUI smoke tests

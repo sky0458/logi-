@@ -17,6 +17,7 @@ pub struct Client<'a, T: Transport> {
     next_id: u8,
     short: bool,
     deadline: Option<Instant>,
+    guard: Option<&'a dyn Fn() -> bool>,
 }
 
 impl<'a, T: Transport> Client<'a, T> {
@@ -28,6 +29,7 @@ impl<'a, T: Transport> Client<'a, T> {
             next_id: 1 + seed % 15,
             short: false,
             deadline: None,
+            guard: None,
         }
     }
 
@@ -38,6 +40,17 @@ impl<'a, T: Transport> Client<'a, T> {
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
     }
+    pub fn set_guard(&mut self, guard: Option<&'a dyn Fn() -> bool>) {
+        self.guard = guard;
+    }
+
+    fn check_generation(&self) -> Result<()> {
+        if self.guard.is_some_and(|valid| !valid()) {
+            return Err("Connection generation changed".into());
+        }
+        Ok(())
+    }
+
     pub fn ping(&mut self) -> Result<(u8, u8)> {
         let response = self.request(0, 1, &[0, 0, 0x5a])?;
         if response[2] != 0x5a {
@@ -52,6 +65,7 @@ impl<'a, T: Transport> Client<'a, T> {
     }
 
     fn request(&mut self, feature: u8, function: u8, params: &[u8]) -> Result<[u8; 16]> {
+        self.check_generation()?;
         if params.len() > 16 || function > 15 {
             return Err("Invalid request".into());
         }
@@ -73,17 +87,27 @@ impl<'a, T: Transport> Client<'a, T> {
         if timeout.is_zero() {
             return Err("Event transaction deadline exceeded".into());
         }
+        self.check_generation()?;
         self.io.write(&tx[..if short { 7 } else { 20 }])?;
         loop {
+            self.check_generation()?;
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err("HID++ response timeout".into());
             }
+            // During a transaction, bound each receive wait so a new connection
+            // generation can supersede the old request without waiting for its full timeout.
+            let left = if self.guard.is_some() {
+                left.min(Duration::from_millis(20))
+            } else {
+                left
+            };
             let mut rx = [0u8; 64];
             let n = self.io.read(
                 &mut rx,
                 left.as_millis().max(1).min(i32::MAX as u128) as i32,
             )?;
+            self.check_generation()?;
             if n < 5 || rx[1] != self.slot || !matches!(rx[0], 0x10 | REPORT) {
                 continue;
             }
@@ -242,6 +266,14 @@ mod tests {
         let mut c = Client::new(&fake, 1, Duration::from_millis(100), 0);
         assert!(c.set_mode_guarded(7, 0, &|| false).is_err());
         assert_eq!(fake.writes.borrow().len(), 1);
+    }
+    #[test]
+    fn cancelled_generation_prevents_any_request() {
+        let fake = Fake::new(vec![]);
+        let mut c = Client::new(&fake, 1, Duration::from_millis(100), 0);
+        c.set_guard(Some(&|| false));
+        assert_eq!(c.wheel_index().unwrap_err(), "Connection generation changed");
+        assert!(fake.writes.borrow().is_empty());
     }
     #[test]
     fn expired_event_budget_prevents_request() {

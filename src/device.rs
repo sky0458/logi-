@@ -135,16 +135,20 @@ fn wheel_client<'a>(
     timeout: Duration,
     seed: u8,
     deadline: Option<std::time::Instant>,
+    guard: Option<&'a dyn Fn() -> bool>,
 ) -> Result<(Client<'a, Hid>, u8)> {
     let mut c = Client::new(device, slot, timeout, seed);
     c.set_deadline(deadline);
+    c.set_guard(guard);
     c.prefer_short(device.prefer_short());
     match c.wheel_index() {
         Ok(index) => Ok((c, index)),
+        Err(e) if e == "Connection generation changed" => Err(e),
         Err(short_error) if device.short.is_some() && device.long.is_some() => {
             c.prefer_short(false);
             match c.wheel_index() {
                 Ok(index) => Ok((c, index)),
+                Err(e) if e == "Connection generation changed" => Err(e),
                 Err(long_error) => Err(format!("short: {short_error}; long: {long_error}")),
             }
         }
@@ -333,7 +337,7 @@ impl Session {
                 }
             };
             for slot in 1..=6 {
-                let result = wheel_client(&device, slot, Duration::from_millis(650), slot, None)
+                let result = wheel_client(&device, slot, Duration::from_millis(650), slot, None, None)
                     .and_then(|(mut c, index)| {
                         let mode = c.get_mode(index)?;
                         let version = c.ping().ok();
@@ -374,6 +378,7 @@ impl Session {
             Duration::from_millis(config.timeout_ms),
             0,
             None,
+            None,
         )?;
         let mode = c.get_mode(index)?;
         protocol::validate_mode(mode)?;
@@ -411,13 +416,21 @@ impl Session {
             let expected_offline = !e.attempted
                 && (e.message.contains("0x09") || e.message.contains("HID++ response timeout"));
             let mut listener_live = self.wireless_active();
-            if listener_live && !e.attempted && e.message.contains("HID++ response timeout") && deadline.is_none() {
+            if listener_live
+                && !e.attempted
+                && e.message.contains("HID++ response timeout")
+                && deadline.is_none()
+            {
                 // Verify receiver-side communication before treating a lost mouse
                 // response as a normal wireless disconnect. Failure falls back to
                 // the original synchronous transport on the next attempt.
-                listener_live = self.device.as_ref().is_some_and(|device| receiver_flags(device, 100).is_ok());
+                listener_live = self
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| receiver_flags(device, 100).is_ok());
             }
-            let can_subscribe = !self.wireless_attempted
+            let can_subscribe = deadline.is_none()
+                && !self.wireless_attempted
                 && config.detection_mode == "hybrid"
                 && config.hidpp_event_enabled
                 && matches!(config.receiver_pid, 0xc52b | 0xc532)
@@ -472,10 +485,21 @@ impl Session {
             Duration::from_millis(config.timeout_ms),
             self.seed,
             deadline,
+            Some(valid),
         )
         .map_err(ProbeError::offline)?;
         if reconnect && config.settle_ms > 0 {
-            thread::sleep(Duration::from_millis(config.settle_ms));
+            let until = std::time::Instant::now() + Duration::from_millis(config.settle_ms);
+            loop {
+                if !valid() {
+                    return Err(ProbeError::offline("Connection generation changed".into()));
+                }
+                let remaining = until.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
             index = c.wheel_index().map_err(ProbeError::offline)?;
         }
         let current = c.get_mode(index).map_err(ProbeError::offline)?;
