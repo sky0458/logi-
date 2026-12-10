@@ -67,8 +67,12 @@ impl<'a, T: Transport> Client<'a, T> {
         ]);
         tx[4..4 + params.len()].copy_from_slice(params);
         let start = Instant::now();
-        let timeout = self.deadline.map_or(self.timeout, |d| self.timeout.min(d.saturating_duration_since(start)));
-        if timeout.is_zero() { return Err("Event transaction deadline exceeded".into()); }
+        let timeout = self.deadline.map_or(self.timeout, |d| {
+            self.timeout.min(d.saturating_duration_since(start))
+        });
+        if timeout.is_zero() {
+            return Err("Event transaction deadline exceeded".into());
+        }
         self.io.write(&tx[..if short { 7 } else { 20 }])?;
         loop {
             let left = timeout.saturating_sub(start.elapsed());
@@ -110,17 +114,26 @@ impl<'a, T: Transport> Client<'a, T> {
         self.set_mode_guarded(index, mode, &|| true)
     }
 
-    pub fn set_mode_guarded(&mut self, index: u8, mode: u8, valid: &dyn Fn() -> bool) -> Result<()> {
+    pub fn set_mode_guarded(
+        &mut self,
+        index: u8,
+        mode: u8,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<()> {
         validate_mode(mode)?;
         let existing = self.request(index, 1, &[])?;
-        if !valid() { return Err("Connection generation changed".into()); }
+        if !valid() {
+            return Err("Connection generation changed".into());
+        }
         self.request(
             index,
             2,
             &[(existing[0] & !MASK) | mode, existing[1], existing[2]],
         )?;
         let actual = self.get_mode(index)?;
-        if !valid() { return Err("Connection generation changed".into()); }
+        if !valid() {
+            return Err("Connection generation changed".into());
+        }
         if actual != mode {
             return Err(format!("Read-back mismatch: wanted {mode}, got {actual}"));
         }

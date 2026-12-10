@@ -2,11 +2,21 @@ use crate::protocol::{desired_mode, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
-fn detection_mode() -> String { "hybrid".into() }
-fn hybrid_online() -> u64 { 5000 }
-fn event_budget() -> u64 { 1500 }
-fn event_timeout() -> u64 { 150 }
-fn fast_delays() -> Vec<u64> { vec![25, 50, 100, 200] }
+fn detection_mode() -> String {
+    "hybrid".into()
+}
+fn hybrid_online() -> u64 {
+    5000
+}
+fn event_budget() -> u64 {
+    1500
+}
+fn event_timeout() -> u64 {
+    150
+}
+fn fast_delays() -> Vec<u64> {
+    vec![25, 50, 100, 200]
+}
 fn yes() -> bool {
     true
 }
@@ -155,7 +165,15 @@ impl Config {
         if !matches!(self.detection_mode.as_str(), "hybrid" | "polling") {
             return Err("Detection mode must be hybrid or polling".into());
         }
-        if !(250..=60000).contains(&self.hybrid_online_poll_ms) || !(100..=10000).contains(&self.fast_retry_budget_ms) || !(50..=1000).contains(&self.event_probe_timeout_ms) || self.fast_retry_delays_ms.len() > 8 || self.fast_retry_delays_ms.iter().any(|d| !(5..=2000).contains(d)) {
+        if !(250..=60000).contains(&self.hybrid_online_poll_ms)
+            || !(100..=10000).contains(&self.fast_retry_budget_ms)
+            || !(50..=1000).contains(&self.event_probe_timeout_ms)
+            || self.fast_retry_delays_ms.len() > 8
+            || self
+                .fast_retry_delays_ms
+                .iter()
+                .any(|d| !(5..=2000).contains(d))
+        {
             return Err("Invalid event retry settings".into());
         }
         desired_mode(self.baseline_mode, &self.resolution)

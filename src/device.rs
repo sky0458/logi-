@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::protocol::{self, Client, Result, Transport};
-use hidapi::{DeviceInfo, HidApi, HidDevice};
 use crate::{hid_dispatcher::Dispatcher, scheduler::Signal};
+use hidapi::{DeviceInfo, HidApi, HidDevice};
 use std::{ffi::CString, sync::Arc, thread, time::Duration};
 
 struct Hid {
@@ -24,7 +24,9 @@ impl Transport for Hid {
             _ => None,
         }
         .ok_or("Missing HID++ report endpoint")?;
-        if let Some(dispatcher) = &self.dispatcher { dispatcher.expect(data)?; }
+        if let Some(dispatcher) = &self.dispatcher {
+            dispatcher.expect(data)?;
+        }
         let n = device.write(data).map_err(|e| format!("HID write: {e}"))?;
         // Some Windows backends report the padded HID report length.
         if n < data.len() {
@@ -33,7 +35,9 @@ impl Transport for Hid {
         Ok(())
     }
     fn read(&self, data: &mut [u8], timeout_ms: i32) -> Result<usize> {
-        if let Some(dispatcher) = &self.dispatcher { return dispatcher.read(data, timeout_ms); }
+        if let Some(dispatcher) = &self.dispatcher {
+            return dispatcher.read(data, timeout_ms);
+        }
         let start = std::time::Instant::now();
         let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
         loop {
@@ -111,7 +115,16 @@ fn open(api: &HidApi, config: &Config) -> Result<(Hid, Option<String>)> {
     let identity = candidates.iter().find_map(|d| serial(d)).map(str::to_owned);
     let short_path = shorts.first().map(|d| d.path().to_owned());
     let long_path = longs.first().map(|d| d.path().to_owned());
-    Ok((Hid { short, long, short_path, long_path, dispatcher: None }, identity))
+    Ok((
+        Hid {
+            short,
+            long,
+            short_path,
+            long_path,
+            dispatcher: None,
+        },
+        identity,
+    ))
 }
 
 // Use short requests on receivers that expose the short collection; a
@@ -142,26 +155,36 @@ fn wheel_client<'a>(
 // HID++ 1.0 receiver register 0x00. Only the wireless notification bit is
 // modified; all other bytes are read and retained. Never restore a stale
 // snapshot on exit (other software may have changed the shared register).
-fn receiver_exchange(device: &Hid, command: u8, flags: [u8;3], timeout_ms: u64) -> Result<[u8;3]> {
-    let tx=[0x10,0xff,command,0,flags[0],flags[1],flags[2]];
+fn receiver_exchange(
+    device: &Hid,
+    command: u8,
+    flags: [u8; 3],
+    timeout_ms: u64,
+) -> Result<[u8; 3]> {
+    let tx = [0x10, 0xff, command, 0, flags[0], flags[1], flags[2]];
     device.write(&tx)?;
-    let start=std::time::Instant::now();
-    let timeout=Duration::from_millis(timeout_ms);
+    let start = std::time::Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
     loop {
-        let left=timeout.saturating_sub(start.elapsed());
-        if left.is_zero() { return Err("Receiver notification register timeout".into()); }
-        let mut rx=[0u8;64];
-        let n=device.read(&mut rx,left.as_millis().max(1) as i32)?;
-        if n>=7 && rx[0]==0x10 && rx[1]==0xff && rx[2]==command && rx[3]==0 {
-            return Ok([rx[4],rx[5],rx[6]]);
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err("Receiver notification register timeout".into());
         }
-        if n>=6 && rx[1]==0xff && rx[2]==0x8f && rx[3]==command && rx[4]==0 {
-            return Err(format!("Receiver notification register error 0x{:02x}",rx[5]));
+        let mut rx = [0u8; 64];
+        let n = device.read(&mut rx, left.as_millis().max(1) as i32)?;
+        if n >= 7 && rx[0] == 0x10 && rx[1] == 0xff && rx[2] == command && rx[3] == 0 {
+            return Ok([rx[4], rx[5], rx[6]]);
+        }
+        if n >= 6 && rx[1] == 0xff && rx[2] == 0x8f && rx[3] == command && rx[4] == 0 {
+            return Err(format!(
+                "Receiver notification register error 0x{:02x}",
+                rx[5]
+            ));
         }
     }
 }
-fn receiver_flags(device: &Hid, timeout_ms: u64) -> Result<[u8;3]> {
-    receiver_exchange(device,0x81,[0;3],timeout_ms)
+fn receiver_flags(device: &Hid, timeout_ms: u64) -> Result<[u8; 3]> {
+    receiver_exchange(device, 0x81, [0; 3], timeout_ms)
 }
 
 #[derive(Clone, Debug)]
@@ -216,27 +239,59 @@ impl Session {
         self.wireless_attempted = false;
     }
     pub fn wireless_active(&self) -> bool {
-        self.device.as_ref().and_then(|d| d.dispatcher.as_ref()).is_some_and(Dispatcher::healthy)
+        self.device
+            .as_ref()
+            .and_then(|d| d.dispatcher.as_ref())
+            .is_some_and(Dispatcher::healthy)
     }
-    pub fn ensure_wireless(&mut self, config: &Config, signal: Arc<Signal>, dry_run: bool) -> Option<Result<()>> {
-        if self.wireless_attempted || !matches!(config.receiver_pid, 0xc52b | 0xc532) { return None; }
+    pub fn ensure_wireless(
+        &mut self,
+        config: &Config,
+        signal: Arc<Signal>,
+        dry_run: bool,
+    ) -> Option<Result<()>> {
+        if self.wireless_attempted || !matches!(config.receiver_pid, 0xc52b | 0xc532) {
+            return None;
+        }
         let device = self.device.as_mut()?;
         self.wireless_attempted = true;
-        if device.short.is_none() { return Some(Err("Unifying short collection unavailable".into())); }
-        Some((|| {
+        if device.short.is_none() {
+            return Some(Err("Unifying short collection unavailable".into()));
+        }
+        let result = (|| {
+            let api = self.api.as_ref().ok_or("HID API unavailable")?;
+            let readers = [&device.short_path, &device.long_path]
+                .into_iter()
+                .flatten()
+                .map(|path| api.open_path(path).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<_>>>()?;
+            // Prove that the separate input handles actually receive receiver replies
+            // before changing a shared receiver flag or using this transport.
+            device.dispatcher = Some(Dispatcher::start(
+                readers,
+                signal,
+                config.receiver_pid,
+                config.slot,
+            )?);
             let mut flags = receiver_flags(device, 150)?;
             if flags[1] & 1 == 0 {
-                if dry_run || !config.auto_repair_enabled { return Err("Wireless notification bit disabled; read-only mode".into()); }
+                if dry_run || !config.auto_repair_enabled {
+                    return Err("Wireless notification bit disabled; read-only mode".into());
+                }
                 flags[1] |= 1;
                 receiver_exchange(device, 0x80, flags, 150)?;
-                if receiver_flags(device, 150)?[1] & 1 == 0 { return Err("Wireless notification bit did not read back".into()); }
+                if receiver_flags(device, 150)?[1] & 1 == 0 {
+                    return Err("Wireless notification bit did not read back".into());
+                }
             }
-            let api = self.api.as_ref().ok_or("HID API unavailable")?;
-            let readers = [&device.short_path, &device.long_path].into_iter().flatten()
-                .map(|path| api.open_path(path).map_err(|e| e.to_string())).collect::<Result<Vec<_>>>()?;
-            device.dispatcher = Some(Dispatcher::start(readers, signal, config.receiver_pid, config.slot)?);
             Ok(())
-        })())
+        })();
+        if result.is_err() {
+            // Old synchronous input handles may have received duplicate replies.
+            // Reopen them instead of reusing a stale input queue.
+            self.device = None;
+        }
+        Some(result)
     }
     fn api(&mut self) -> Result<&mut HidApi> {
         if self.api.is_none() {
@@ -339,11 +394,22 @@ impl Session {
     ) -> std::result::Result<Observation, ProbeError> {
         self.probe_guarded(config, reconnect, manual, dry_run, None, &|| true)
     }
-    pub fn probe_guarded(&mut self, config: &Config, reconnect: bool, manual: bool, dry_run: bool, deadline: Option<std::time::Instant>, valid: &dyn Fn() -> bool) -> std::result::Result<Observation, ProbeError> {
+    pub fn probe_guarded(
+        &mut self,
+        config: &Config,
+        reconnect: bool,
+        manual: bool,
+        dry_run: bool,
+        deadline: Option<std::time::Instant>,
+        valid: &dyn Fn() -> bool,
+    ) -> std::result::Result<Observation, ProbeError> {
         let result = self.probe_inner(config, reconnect, manual, dry_run, deadline, valid);
         if let Err(e) = &result {
-            let expected_offline = !e.attempted && (e.message.contains("0x09") || e.message.contains("HID++ response timeout"));
-            if !expected_offline || self.device.is_none() {
+            let expected_offline = !e.attempted
+                && (e.message.contains("0x09") || e.message.contains("HID++ response timeout"));
+            let listener_live = self.wireless_active();
+            let can_subscribe = !self.wireless_attempted && config.detection_mode == "hybrid" && config.hidpp_event_enabled && matches!(config.receiver_pid, 0xc52b | 0xc532) && self.device.is_some();
+            if !expected_offline || !(listener_live || can_subscribe) {
                 let attempted = self.wireless_attempted;
                 self.reset();
                 self.wireless_attempted = attempted;
@@ -360,10 +426,16 @@ impl Session {
         deadline: Option<std::time::Instant>,
         valid: &dyn Fn() -> bool,
     ) -> std::result::Result<Observation, ProbeError> {
-        if self.device.as_ref().and_then(|d|d.dispatcher.as_ref()).is_some_and(|d| !d.healthy()) {
+        if self
+            .device
+            .as_ref()
+            .and_then(|d| d.dispatcher.as_ref())
+            .is_some_and(|d| !d.healthy())
+        {
             self.reset();
             self.wireless_attempted = true; // reopen in the verified synchronous mode
         }
+        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
         if self.device.is_none() {
             let api = self.api().map_err(ProbeError::offline)?;
             api.refresh_devices()
@@ -371,6 +443,7 @@ impl Session {
             let (device, _) = open(api, config).map_err(ProbeError::offline)?;
             self.device = Some(device);
         }
+        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
         let device = self
             .device
             .as_ref()
@@ -389,16 +462,19 @@ impl Session {
             index = c.wheel_index().map_err(ProbeError::offline)?;
         }
         let current = c.get_mode(index).map_err(ProbeError::offline)?;
-        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
+        if !valid() {
+            return Err(ProbeError::offline("Connection generation changed".into()));
+        }
         let desired = config.validate().map_err(ProbeError::offline)?;
         let write = manual
             || protocol::should_write(current, desired, reconnect, config.force_on_reconnect);
         let applied = write && !dry_run;
         if applied {
-            c.set_mode_guarded(index, desired, valid).map_err(|message| ProbeError {
-                message,
-                attempted: true,
-            })?;
+            c.set_mode_guarded(index, desired, valid)
+                .map_err(|message| ProbeError {
+                    message,
+                    attempted: true,
+                })?;
         }
         Ok(Observation {
             current: if applied { desired } else { current },

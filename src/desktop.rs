@@ -13,14 +13,15 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Shell::{
-            NIM_SETVERSION, NOTIFYICON_VERSION_4, NIF_SHOWTIP, NIN_SELECT, NIN_KEYSELECT,
-            ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
-            NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP,
+            NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT,
+            NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
         },
         WindowsAndMessaging::*,
     },
 };
 const TRAY_MSG: u32 = WM_APP + 1;
+const NIN_KEYSELECT_MSG: u32 = NIN_SELECT + 1;
 const TIMER: usize = 1;
 const SCAN: u16 = 10;
 const CAPTURE: u16 = 11;
@@ -179,28 +180,47 @@ fn show(hwnd: HWND) {
 fn original_icon() -> isize {
     // Opaque high-contrast blue mouse on transparent background. CreateIcon
     // accepts a 32-bit BGRA XOR bitmap and a word-aligned AND mask.
-    let rows: [u16; 16] = [0,0x07e0,0x0ff0,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x1ff8,0x0ff0,0x07e0,0];
+    let rows: [u16; 16] = [
+        0, 0x07e0, 0x0ff0, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8, 0x1ff8,
+        0x1ff8, 0x0ff0, 0x07e0, 0,
+    ];
     let mut and = [0xffu8; 32];
-    let mut xor = [0u8; 16*16*4];
-    for (y,row) in rows.iter().enumerate() {
+    let mut xor = [0u8; 16 * 16 * 4];
+    for (y, row) in rows.iter().enumerate() {
         for x in 0..16 {
             if row & (0x8000 >> x) != 0 {
-                let offset = (y*16+x)*4;
-                let light = (x==7||x==8) && (3..=7).contains(&y);
-                xor[offset..offset+4].copy_from_slice(if light { &[255,255,255,255] } else { &[240,140,36,255] });
-                and[y*2+x/8] &= !(0x80 >> (x%8));
+                let offset = (y * 16 + x) * 4;
+                let light = (x == 7 || x == 8) && (3..=7).contains(&y);
+                xor[offset..offset + 4].copy_from_slice(if light {
+                    &[255, 255, 255, 255]
+                } else {
+                    &[240, 140, 36, 255]
+                });
+                and[y * 2 + x / 8] &= !(0x80 >> (x % 8));
             }
         }
     }
-    unsafe { CreateIcon(GetModuleHandleW(null()),16,16,1,32,and.as_ptr(),xor.as_ptr()) }
+    unsafe {
+        CreateIcon(
+            GetModuleHandleW(null()),
+            16,
+            16,
+            1,
+            32,
+            and.as_ptr(),
+            xor.as_ptr(),
+        )
+    }
 }
-fn add_tray(tray: &mut NOTIFYICONDATAW) -> (bool,bool) {
+fn add_tray(tray: &mut NOTIFYICONDATAW) -> (bool, bool) {
     tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     // SAFETY: HWND and icon live until the UI message loop is destroyed.
     unsafe {
-        if Shell_NotifyIconW(NIM_ADD,tray)==0 { return (false,false); }
-        tray.Anonymous.uVersion=NOTIFYICON_VERSION_4;
-        (true, Shell_NotifyIconW(NIM_SETVERSION,tray)!=0)
+        if Shell_NotifyIconW(NIM_ADD, tray) == 0 && Shell_NotifyIconW(NIM_MODIFY, tray) == 0 {
+            return (false, false);
+        }
+        tray.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        (true, Shell_NotifyIconW(NIM_SETVERSION, tray) != 0)
     }
 }
 fn copy_wide(target: &mut [u16], value: &str) {
@@ -324,15 +344,19 @@ impl Ui {
         copy_wide(&mut self.tray.szTip, &state);
         self.tray.uFlags = NIF_TIP | NIF_SHOWTIP;
         unsafe {
-            if Shell_NotifyIconW(NIM_MODIFY, &self.tray) == 0 { self.has_tray = false; }
+            if Shell_NotifyIconW(NIM_MODIFY, &self.tray) == 0 {
+                self.has_tray = false;
+            }
         }
     }
     fn restore_tray(&mut self) {
-        let (ok,v4)=add_tray(&mut self.tray);
-        self.has_tray=ok;
-        self.tray_v4=v4;
-        self.tray_retry_at=std::time::Instant::now()+std::time::Duration::from_secs(2);
-        if !ok { show(self.hwnd); }
+        let (ok, v4) = add_tray(&mut self.tray);
+        self.has_tray = ok;
+        self.tray_v4 = v4;
+        self.tray_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        if !ok && unsafe { IsWindowVisible(self.hwnd) } == 0 {
+            show(self.hwnd);
+        }
     }
     fn tick(&mut self) {
         if self.smoke {
@@ -341,7 +365,9 @@ impl Ui {
             }
             return;
         }
-        if !self.has_tray && std::time::Instant::now() >= self.tray_retry_at { self.restore_tray(); }
+        if !self.has_tray && std::time::Instant::now() >= self.tray_retry_at {
+            self.restore_tray();
+        }
         loop {
             let event = self.worker.as_ref().and_then(|w| w.rx.try_recv().ok());
             match event {
@@ -585,9 +611,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 true
             }
             TRAY_MSG => {
-                let code = if ui.tray_v4 { (l as u32) & 0xffff } else { l as u32 };
+                let code = if ui.tray_v4 {
+                    (l as u32) & 0xffff
+                } else {
+                    l as u32
+                };
                 match code {
-                    WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => show(hwnd),
+                    WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT_MSG => show(hwnd),
                     WM_CONTEXTMENU => ui.menu(),
                     WM_RBUTTONUP if !ui.tray_v4 => ui.menu(),
                     _ => {}
@@ -610,7 +640,11 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         let instance = GetModuleHandleW(null());
         let name = wide(platform::CLASS);
         let owned_icon = original_icon();
-        let icon = if owned_icon != 0 { owned_icon } else { LoadIconW(0, IDI_APPLICATION) };
+        let icon = if owned_icon != 0 {
+            owned_icon
+        } else {
+            LoadIconW(0, IDI_APPLICATION)
+        };
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,

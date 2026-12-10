@@ -2,15 +2,18 @@ use crate::{
     config::{self, Config},
     device::{Candidate, Session},
     device_notification::Registration,
-    scheduler::{FastRetry, Kind, Signal, Trigger},
     logging::{now, Logger},
     monitor::{Monitor, Phase},
     platform,
     protocol::Result,
+    scheduler::{FastRetry, Kind, Signal, Trigger},
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, mpsc::{self, Receiver, RecvTimeoutError, Sender}},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -90,6 +93,7 @@ struct Runtime {
     signal: Arc<Signal>,
     registration: Option<Registration>,
     retry: Option<FastRetry>,
+    wireless_confirmed: bool,
 }
 impl Runtime {
     fn emit(&self, event: Event) {
@@ -169,7 +173,12 @@ impl Runtime {
         }
         self.startup_ok = platform::autostart_status().ok();
         let reset = binding_change
-            || self.config.as_ref().is_some_and(|old| old.detection_mode != c.detection_mode || old.hidpp_event_enabled != c.hidpp_event_enabled || old.usb_event_enabled != c.usb_event_enabled || old.dry_run != c.dry_run)
+            || self.config.as_ref().is_some_and(|old| {
+                old.detection_mode != c.detection_mode
+                    || old.hidpp_event_enabled != c.hidpp_event_enabled
+                    || old.usb_event_enabled != c.usb_event_enabled
+                    || old.dry_run != c.dry_run
+            })
             || self
                 .config
                 .as_ref()
@@ -177,9 +186,10 @@ impl Runtime {
         self.config = Some(c.clone());
         self.configure_events();
         if reset {
+            self.session.reset();
             self.signal.invalidate();
             self.retry = None;
-            self.session.reset();
+            self.wireless_confirmed = false;
             self.state.online = false;
             self.state.current = None;
             self.state.failures = 0;
@@ -216,61 +226,132 @@ impl Runtime {
         Ok(())
     }
     fn configure_events(&mut self) {
-        let hybrid = self.config.as_ref().filter(|c| c.detection_mode == "hybrid");
-        let pid = hybrid.filter(|c| c.usb_event_enabled || c.hidpp_event_enabled).map_or(0, |c|c.receiver_pid);
-        let usb = hybrid.is_some_and(|c|c.usb_event_enabled);
+        let hybrid = self
+            .config
+            .as_ref()
+            .filter(|c| c.detection_mode == "hybrid");
+        let pid = hybrid
+            .filter(|c| c.usb_event_enabled || c.hidpp_event_enabled)
+            .map_or(0, |c| c.receiver_pid);
+        let usb = hybrid.is_some_and(|c| c.usb_event_enabled);
         self.signal.set_pid(pid);
         if !usb {
             self.registration = None;
-            if pid==0 {self.retry=None;}
+            if pid == 0 {
+                self.retry = None;
+            }
         } else if self.registration.is_none() {
             match Registration::register(self.signal.clone()) {
-                Ok(reg) => { self.registration=Some(reg); self.log("INFO","USB_EVENT listener registered"); }
-                Err(e) => self.log("WARN",&format!("USB_EVENT unavailable; polling fallback: {e}")),
+                Ok(reg) => {
+                    self.registration = Some(reg);
+                    self.log("INFO", "USB_EVENT listener registered");
+                }
+                Err(e) => self.log(
+                    "WARN",
+                    &format!("USB_EVENT unavailable; polling fallback: {e}"),
+                ),
             }
         }
     }
     fn ensure_wireless(&mut self) {
-        let Some(c)=self.config.clone() else {return;};
-        if c.detection_mode!="hybrid" || !c.hidpp_event_enabled {return;}
-        let dry=self.override_dry||c.dry_run;
-        match self.session.ensure_wireless(&c,self.signal.clone(),dry) {
-            Some(Ok(())) => self.log("INFO","HIDPP_EVENT listener registered (Unifying wireless bit verified)"),
-            Some(Err(e)) => self.log("WARN",&format!("HIDPP_EVENT unavailable; polling fallback: {e}")),
-            None => {},
+        let Some(c) = self.config.clone() else {
+            return;
+        };
+        if c.detection_mode != "hybrid" || !c.hidpp_event_enabled || !c.auto_repair_enabled {
+            return;
+        }
+        let dry = self.override_dry || c.dry_run;
+        match self.session.ensure_wireless(&c, self.signal.clone(), dry) {
+            Some(Ok(())) => self.log(
+                "INFO",
+                "HIDPP_EVENT listener registered (Unifying wireless bit verified)",
+            ),
+            Some(Err(e)) => self.log(
+                "WARN",
+                &format!("HIDPP_EVENT unavailable; polling fallback: {e}"),
+            ),
+            None => {}
         }
     }
     fn device_changed(&mut self, trigger: Trigger) {
         self.retry = None;
-        if matches!(trigger.kind, Kind::UsbArrival | Kind::UsbRemoval) { self.session.reset(); }
-        self.state.expected_offline(format!("{} {:?}", trigger.kind.label(), trigger.kind));
-        self.log("INFO", &format!("{} {:?} generation={} wake_ms={} merged={}", trigger.kind.label(),trigger.kind,trigger.generation,trigger.at.elapsed().as_millis(),self.signal.merged()));
+        if trigger.reset_receiver {
+            self.session.reset();
+            self.wireless_confirmed = false;
+        }
+        if matches!(trigger.kind, Kind::WirelessArrival | Kind::WirelessRemoval) {
+            self.wireless_confirmed = true;
+        }
+        self.state
+            .expected_offline(format!("{} {:?}", trigger.kind.label(), trigger.kind));
+        self.log(
+            "INFO",
+            &format!(
+                "{} {:?} generation={} wake_ms={} merged={}",
+                trigger.kind.label(),
+                trigger.kind,
+                trigger.generation,
+                trigger.at.elapsed().as_millis(),
+                self.signal.merged()
+            ),
+        );
         if let Some(c) = self.config.as_ref() {
             if trigger.kind.arrival() && c.auto_repair_enabled {
                 self.retry = Some(FastRetry::new(trigger, c.fast_retry_budget_ms));
             }
         }
-        if self.config.as_ref().is_some_and(|c| !c.auto_repair_enabled) { self.state.phase = Phase::Paused; }
+        if self.config.as_ref().is_some_and(|c| !c.auto_repair_enabled) {
+            self.state.phase = Phase::Paused;
+        }
         self.snapshot();
     }
     fn attempt_event(&mut self) {
-        let Some(mut retry) = self.retry.take() else { return; };
-        if retry.trigger.generation != self.signal.generation() || Instant::now() >= retry.deadline { return; }
-        let Some(c) = self.config.as_ref() else { return; };
-        if !c.auto_repair_enabled { return; }
+        let Some(mut retry) = self.retry.take() else {
+            return;
+        };
+        if retry.trigger.generation != self.signal.generation() || Instant::now() >= retry.deadline
+        {
+            return;
+        }
+        let Some(c) = self.config.as_ref() else {
+            return;
+        };
+        if !c.auto_repair_enabled {
+            return;
+        }
         let delays = c.fast_retry_delays_ms.clone();
-        let writes=self.state.successes;
+        let writes = self.state.successes;
         self.probe_inner(false, Some((retry.trigger, retry.deadline)));
-        if self.state.online && retry.trigger.generation==self.signal.generation() {
-            let outcome=if self.state.successes>writes {"verified"} else {"ready_no_write"};
-            self.log("INFO", &format!("{} generation={} outcome={} event_to_complete_ms={}",retry.trigger.kind.label(),retry.trigger.generation,outcome,retry.trigger.at.elapsed().as_millis()));
+        if self.state.online && retry.trigger.generation == self.signal.generation() {
+            let outcome = if self.state.successes > writes {
+                "verified"
+            } else {
+                "ready_no_write"
+            };
+            self.log(
+                "INFO",
+                &format!(
+                    "{} generation={} outcome={} event_to_complete_ms={}",
+                    retry.trigger.kind.label(),
+                    retry.trigger.generation,
+                    outcome,
+                    retry.trigger.at.elapsed().as_millis()
+                ),
+            );
+            self.ensure_wireless();
         } else if retry.trigger.generation == self.signal.generation() && retry.advance(&delays) {
             self.retry = Some(retry);
         } else {
-            self.log("INFO", "Fast retry budget exhausted or connection superseded; polling fallback");
+            self.log(
+                "INFO",
+                "Fast retry budget exhausted or connection superseded; polling fallback",
+            );
         }
     }
-    fn probe(&mut self, manual: bool) { self.probe_inner(manual, None); }
+    fn probe(&mut self, manual: bool) {
+        self.probe_inner(manual, None);
+        self.ensure_wireless();
+    }
     fn probe_inner(&mut self, manual: bool, event: Option<(Trigger, Instant)>) {
         let Some(mut c) = self.config.clone() else {
             return;
@@ -287,12 +368,35 @@ impl Runtime {
         }
         let dry = self.override_dry || c.dry_run;
         let start = Instant::now();
-        let generation = event.map_or_else(|| self.signal.generation(), |(t,_)| t.generation);
+        let generation = event.map_or_else(|| self.signal.generation(), |(t, _)| t.generation);
         let signal = self.signal.clone();
-        if event.is_some() { c.settle_ms = 0; c.timeout_ms = c.timeout_ms.min(c.event_probe_timeout_ms); }
-        let result = self.session.probe_guarded(&c,reconnect,manual,dry,event.map(|(_,deadline)|deadline), &|| signal.generation() == generation);
-        if signal.generation() != generation { self.session.reset(); return; }
-        if event.is_some() { self.log("DEBUG", &format!("event_probe_ms={} success={}",start.elapsed().as_millis(),result.is_ok())); }
+        if event.is_some() {
+            c.settle_ms = 0;
+            c.timeout_ms = c.timeout_ms.min(c.event_probe_timeout_ms);
+        }
+        let result = self.session.probe_guarded(
+            &c,
+            reconnect,
+            manual,
+            dry,
+            event.map(|(_, deadline)| deadline),
+            &|| signal.generation() == generation,
+        );
+        if signal.generation() != generation {
+            // The queued event owns the connection transition; do not discard a
+            // healthy receiver on a wireless-only notification.
+            return;
+        }
+        if event.is_some() {
+            self.log(
+                "DEBUG",
+                &format!(
+                    "event_probe_ms={} success={}",
+                    start.elapsed().as_millis(),
+                    result.is_ok()
+                ),
+            );
+        }
         match result {
             Ok(o) => {
                 if reconnect {
@@ -345,9 +449,6 @@ impl Runtime {
             }
         }
         self.snapshot();
-        // Establish subscriptions after the urgent repair path, not before it.
-        // While offline the receiver remains open so wireless notifications can arrive.
-        if event.is_none() || self.state.online { self.ensure_wireless(); }
     }
 }
 fn run(
@@ -378,6 +479,7 @@ fn run(
         signal,
         registration: None,
         retry: None,
+        wireless_confirmed: false,
     };
     if r.path.exists() {
         match config::load(&r.path) {
@@ -405,14 +507,30 @@ fn run(
             .as_ref()
             .map(|c| r.state.delay(c))
             .unwrap_or(Duration::from_secs(60));
-        if let Some(c)=r.config.as_ref() {
-            if r.state.phase==Phase::Online && r.session.wireless_active() && r.registration.is_some() && c.detection_mode=="hybrid" { wait=Duration::from_millis(c.hybrid_online_poll_ms); }
+        if let Some(c) = r.config.as_ref() {
+            if r.state.phase == Phase::Online
+                && r.session.wireless_active()
+                && r.wireless_confirmed
+                && r.registration.is_some()
+                && c.detection_mode == "hybrid"
+            {
+                wait = Duration::from_millis(c.hybrid_online_poll_ms);
+            }
         }
-        if let Some(retry) = &r.retry { wait = retry.due().saturating_duration_since(Instant::now()); }
+        if let Some(retry) = &r.retry {
+            wait = retry.due().saturating_duration_since(Instant::now());
+        }
         let command = match commands.recv_timeout(wait) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => {
-                if r.retry.as_ref().is_some_and(|retry| retry.due() <= Instant::now()) { r.attempt_event(); } else if r.retry.is_none() { r.probe(false); }
+                if r.retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.due() <= Instant::now())
+                {
+                    r.attempt_event();
+                } else if r.retry.is_none() {
+                    r.probe(false);
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -420,7 +538,9 @@ fn run(
         let result = match command {
             Command::Stop => break,
             Command::DeviceChanged => {
-                if let Some(t) = r.signal.take() { r.device_changed(t); }
+                if let Some(t) = r.signal.take() {
+                    r.device_changed(t);
+                }
                 Ok(())
             }
             Command::Scan => {

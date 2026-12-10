@@ -1,20 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod config;
 #[cfg(windows)]
-mod device_notification;
-#[cfg(windows)]
-mod hid_dispatcher;
-#[cfg(windows)]
-mod scheduler;
-#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod device;
+#[cfg(windows)]
+mod device_notification;
+#[cfg(windows)]
+mod hid_dispatcher;
 mod logging;
 mod monitor;
 #[cfg(windows)]
 mod platform;
 mod protocol;
+#[cfg(windows)]
+mod scheduler;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
