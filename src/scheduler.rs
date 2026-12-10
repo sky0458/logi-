@@ -66,6 +66,11 @@ impl Signal {
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
+    pub fn invalidate(&self) {
+        let mut p=self.pending.lock().unwrap_or_else(|e|e.into_inner());
+        p.event=None; p.last=None;
+        self.generation.fetch_add(1,Ordering::AcqRel);
+    }
     pub fn target_pid(&self) -> u16 {
         self.pid.load(Ordering::Acquire)
     }

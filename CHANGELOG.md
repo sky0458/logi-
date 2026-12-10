@@ -4,6 +4,7 @@
 
 - Immediate USB HID arrival/removal notification and generation-aware event scheduling.
 - Fast retries without mandatory settle delay; polling fallback retained.
+- Unifying 0x41 wireless notifications with bounded response dispatcher, receiver flag read-modify-write and synchronous fallback.
 - Windows 11 tray registration, version 4 callbacks, Explorer restart recovery and visible fallback.
 
 

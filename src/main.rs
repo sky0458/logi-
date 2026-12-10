@@ -3,6 +3,8 @@ mod config;
 #[cfg(windows)]
 mod device_notification;
 #[cfg(windows)]
+mod hid_dispatcher;
+#[cfg(windows)]
 mod scheduler;
 #[cfg(windows)]
 mod desktop;

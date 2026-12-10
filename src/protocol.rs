@@ -105,6 +105,7 @@ impl<'a, T: Transport> Client<'a, T> {
         Ok(self.request(index, 1, &[])?[0] & MASK)
     }
 
+    #[cfg(test)]
     pub fn set_mode(&mut self, index: u8, mode: u8) -> Result<()> {
         self.set_mode_guarded(index, mode, &|| true)
     }
