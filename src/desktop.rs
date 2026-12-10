@@ -402,8 +402,10 @@ impl Ui {
                 ShowWindow(self.hwnd, SW_HIDE);
                 let hidden = IsWindowVisible(self.hwnd) == 0;
                 SendMessageW(self.hwnd, platform::SHOW_WINDOW, 0, 0);
-                self.smoke_passed = visible && hidden
-                    && IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0;
+                self.smoke_passed = visible
+                    && hidden
+                    && IsWindowVisible(self.hwnd) != 0
+                    && IsIconic(self.hwnd) == 0;
                 DestroyWindow(self.hwnd);
             }
             return;
@@ -418,7 +420,10 @@ impl Ui {
                 Some(Event::Settings(c, initial)) => {
                     let visible = !c.start_minimized;
                     self.set_settings(*c);
-                    if initial && !self.settings_loaded && (!self.background || visible || !self.has_tray) {
+                    if initial
+                        && !self.settings_loaded
+                        && (!self.background || visible || !self.has_tray)
+                    {
                         show(self.hwnd);
                     }
                     self.settings_loaded = true;
@@ -820,7 +825,9 @@ pub fn run(path: PathBuf, smoke: bool, background: bool) -> Result<()> {
         // Avoid custom bitmap transparency/format ambiguity on Windows 11 Shell.
         // The custom mouse icon remains the window icon; stock icon is shared.
         tray.hIcon = LoadIconW(0, IDI_APPLICATION);
-        if tray.hIcon == 0 { tray.hIcon = icon; }
+        if tray.hIcon == 0 {
+            tray.hIcon = icon;
+        }
         copy_wide(&mut tray.szTip, "Logi+");
         let (has_tray, tray_v4) = add_tray(&mut tray);
         let initial_visible = !background || !path.exists();

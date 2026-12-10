@@ -63,8 +63,17 @@ impl Instance {
                         AllowSetForegroundWindow(pid);
                     }
                     if SendMessageTimeoutW(
-                        hwnd, SHOW_WINDOW, 0, 0, SMTO_ABORTIFHUNG, 1000, &mut result,
-                    ) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                        hwnd,
+                        SHOW_WINDOW,
+                        0,
+                        0,
+                        SMTO_ABORTIFHUNG,
+                        1000,
+                        &mut result,
+                    ) != 0
+                        && IsWindowVisible(hwnd) != 0
+                        && IsIconic(hwnd) == 0
+                    {
                         return Ok(());
                     }
                 }
