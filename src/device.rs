@@ -337,12 +337,13 @@ impl Session {
                 }
             };
             for slot in 1..=6 {
-                let result = wheel_client(&device, slot, Duration::from_millis(650), slot, None, None)
-                    .and_then(|(mut c, index)| {
-                        let mode = c.get_mode(index)?;
-                        let version = c.ping().ok();
-                        Ok((mode, version))
-                    });
+                let result =
+                    wheel_client(&device, slot, Duration::from_millis(650), slot, None, None)
+                        .and_then(|(mut c, index)| {
+                            let mode = c.get_mode(index)?;
+                            let version = c.ping().ok();
+                            Ok((mode, version))
+                        });
                 match result {
                     Ok((mode, version)) => {
                         let candidate = Candidate {

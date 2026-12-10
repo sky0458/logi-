@@ -272,7 +272,10 @@ mod tests {
         let fake = Fake::new(vec![]);
         let mut c = Client::new(&fake, 1, Duration::from_millis(100), 0);
         c.set_guard(Some(&|| false));
-        assert_eq!(c.wheel_index().unwrap_err(), "Connection generation changed");
+        assert_eq!(
+            c.wheel_index().unwrap_err(),
+            "Connection generation changed"
+        );
         assert!(fake.writes.borrow().is_empty());
     }
     #[test]
