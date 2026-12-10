@@ -9,6 +9,8 @@ mod device_notification;
 #[cfg(windows)]
 mod hid_dispatcher;
 mod logging;
+#[cfg(windows)]
+mod metrics;
 mod monitor;
 #[cfg(windows)]
 mod platform;

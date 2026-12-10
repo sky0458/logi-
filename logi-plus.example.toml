@@ -28,3 +28,5 @@ hidpp_event_enabled = true
 fast_retry_budget_ms = 1500
 event_probe_timeout_ms = 150
 fast_retry_delays_ms = [25, 50, 100, 200]
+
+hybrid_online_poll_ms = 5000

@@ -237,6 +237,21 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn invalid_generation_prevents_mode_write() {
+        let fake = Fake::new(vec![vec![0x11, 1, 7, 0x11, 2]]);
+        let mut c = Client::new(&fake, 1, Duration::from_millis(100), 0);
+        assert!(c.set_mode_guarded(7, 0, &|| false).is_err());
+        assert_eq!(fake.writes.borrow().len(), 1);
+    }
+    #[test]
+    fn expired_event_budget_prevents_request() {
+        let fake = Fake::new(vec![]);
+        let mut c = Client::new(&fake, 1, Duration::from_millis(100), 0);
+        c.set_deadline(Some(Instant::now()));
+        assert!(c.wheel_index().is_err());
+        assert!(fake.writes.borrow().is_empty());
+    }
+    #[test]
     fn preserve_inversion_and_disallow_diversion() {
         assert_eq!(desired_mode(6, "low").unwrap(), 4);
         assert_eq!(desired_mode(4, "high").unwrap(), 6);

@@ -75,7 +75,7 @@ impl Signal {
         p.event = None;
         p.last = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
-            self.usb_epoch.fetch_add(1, Ordering::AcqRel);
+        self.usb_epoch.fetch_add(1, Ordering::AcqRel);
     }
     pub fn target_pid(&self) -> u16 {
         self.pid.load(Ordering::Acquire)
@@ -86,13 +86,19 @@ impl Signal {
     pub fn merged(&self) -> u64 {
         self.merged.load(Ordering::Relaxed)
     }
-    pub fn usb_epoch(&self) -> u64 { self.usb_epoch.load(Ordering::Acquire) }
-    pub fn publish_wireless(&self, pid: u16, kind: Kind, epoch: u64) { self.publish_inner(pid,kind,Some(epoch)); }
-    pub fn publish(&self, pid: u16, kind: Kind) { self.publish_inner(pid,kind,None); }
+    pub fn usb_epoch(&self) -> u64 {
+        self.usb_epoch.load(Ordering::Acquire)
+    }
+    pub fn publish_wireless(&self, pid: u16, kind: Kind, epoch: u64) {
+        self.publish_inner(pid, kind, Some(epoch));
+    }
+    pub fn publish(&self, pid: u16, kind: Kind) {
+        self.publish_inner(pid, kind, None);
+    }
     fn publish_inner(&self, pid: u16, kind: Kind, epoch: Option<u64>) {
         let at = Instant::now();
         let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pid == 0 || pid != self.target_pid() || epoch.is_some_and(|v|v!=self.usb_epoch()) {
+        if pid == 0 || pid != self.target_pid() || epoch.is_some_and(|v| v != self.usb_epoch()) {
             return;
         }
         if p.last.is_some_and(|last| {
@@ -101,8 +107,10 @@ impl Signal {
             self.merged.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let physical = matches!(kind,Kind::UsbArrival|Kind::UsbRemoval);
-        if physical { self.usb_epoch.fetch_add(1,Ordering::AcqRel); }
+        let physical = matches!(kind, Kind::UsbArrival | Kind::UsbRemoval);
+        if physical {
+            self.usb_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         let event = Trigger {
             kind,
             at,
@@ -236,7 +244,7 @@ mod tests {
         let old_epoch = signal.usb_epoch();
         signal.publish(0xc52b, Kind::UsbRemoval);
         signal.publish_wireless(0xc52b, Kind::WirelessArrival, old_epoch);
-        let event=signal.take().unwrap();
+        let event = signal.take().unwrap();
         assert_eq!(event.kind, Kind::UsbRemoval);
         assert!(event.reset_receiver);
     }

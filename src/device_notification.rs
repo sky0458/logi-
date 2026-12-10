@@ -36,15 +36,12 @@ impl Registration {
         // SAFETY: filter and output remain live throughout registration; boxed context
         // stays allocated throughout registration including callbacks during this call.
         let status = unsafe {
-            CM_Register_Notification(
-                &filter,
-                context.cast(),
-                Some(callback),
-                &mut handle,
-            )
+            CM_Register_Notification(&filter, context.cast(), Some(callback), &mut handle)
         };
         if status != 0 {
-            unsafe { drop(Arc::from_raw(context)); }
+            unsafe {
+                drop(Arc::from_raw(context));
+            }
             return Err(format!("CM_Register_Notification: 0x{status:08x}"));
         }
         Ok(Self { handle, context })
@@ -57,7 +54,9 @@ impl Drop for Registration {
         let status = unsafe { CM_Unregister_Notification(self.handle) };
         if status == 0 {
             // SAFETY: unregister has drained callbacks; release the one owned reference.
-            unsafe { drop(Arc::from_raw(self.context)); }
+            unsafe {
+                drop(Arc::from_raw(self.context));
+            }
         }
         // On unexpected unregister failure deliberately retain the reference;
         // freeing callback context would risk use-after-free.

@@ -405,10 +405,23 @@ impl Session {
     ) -> std::result::Result<Observation, ProbeError> {
         let result = self.probe_inner(config, reconnect, manual, dry_run, deadline, valid);
         if let Err(e) = &result {
+            if e.message == "Connection generation changed" {
+                return result;
+            }
             let expected_offline = !e.attempted
                 && (e.message.contains("0x09") || e.message.contains("HID++ response timeout"));
-            let listener_live = self.wireless_active();
-            let can_subscribe = !self.wireless_attempted && config.detection_mode == "hybrid" && config.hidpp_event_enabled && matches!(config.receiver_pid, 0xc52b | 0xc532) && self.device.is_some();
+            let mut listener_live = self.wireless_active();
+            if listener_live && !e.attempted && e.message.contains("HID++ response timeout") && deadline.is_none() {
+                // Verify receiver-side communication before treating a lost mouse
+                // response as a normal wireless disconnect. Failure falls back to
+                // the original synchronous transport on the next attempt.
+                listener_live = self.device.as_ref().is_some_and(|device| receiver_flags(device, 100).is_ok());
+            }
+            let can_subscribe = !self.wireless_attempted
+                && config.detection_mode == "hybrid"
+                && config.hidpp_event_enabled
+                && matches!(config.receiver_pid, 0xc52b | 0xc532)
+                && self.device.is_some();
             if !expected_offline || !(listener_live || can_subscribe) {
                 let attempted = self.wireless_attempted;
                 self.reset();
@@ -435,7 +448,9 @@ impl Session {
             self.reset();
             self.wireless_attempted = true; // reopen in the verified synchronous mode
         }
-        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
+        if !valid() {
+            return Err(ProbeError::offline("Connection generation changed".into()));
+        }
         if self.device.is_none() {
             let api = self.api().map_err(ProbeError::offline)?;
             api.refresh_devices()
@@ -443,7 +458,9 @@ impl Session {
             let (device, _) = open(api, config).map_err(ProbeError::offline)?;
             self.device = Some(device);
         }
-        if !valid() { return Err(ProbeError::offline("Connection generation changed".into())); }
+        if !valid() {
+            return Err(ProbeError::offline("Connection generation changed".into()));
+        }
         let device = self
             .device
             .as_ref()

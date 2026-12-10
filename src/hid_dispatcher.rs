@@ -146,7 +146,9 @@ fn receive(device: HidDevice, shared: Arc<Shared>, tx: SyncSender<Report>) {
                 }
                 drop(expected);
                 if let Some(kind) = wireless_link(&data[..n], shared.slot) {
-                    shared.signal.publish_wireless(shared.pid, kind, shared.epoch);
+                    shared
+                        .signal
+                        .publish_wireless(shared.pid, kind, shared.epoch);
                 }
             }
             Err(_) => {

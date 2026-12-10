@@ -35,7 +35,7 @@ const EXIT: u16 = 18;
 const SHOW: u16 = 19;
 const ABOUT: u16 = 20;
 const STARTUP: u16 = 21;
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 12] = [
     "Resolution (captured/low/high)",
     "Poll (ms)",
     "Timeout (ms)",
@@ -46,8 +46,10 @@ const FIELDS: [&str; 10] = [
     "Log level",
     "Log size (MB)",
     "Log files",
+    "Fast probe timeout (ms)",
+    "Fast retry budget (ms)",
 ];
-const CHECKS: [&str; 8] = [
+const CHECKS: [&str; 11] = [
     "Auto repair",
     "Force on reconnect",
     "Dry run (no writes)",
@@ -56,6 +58,9 @@ const CHECKS: [&str; 8] = [
     "Enable logs",
     "Notify failure",
     "Notify success",
+    "Hybrid event-driven mode",
+    "USB event notifications",
+    "Unifying wireless events",
 ];
 
 struct Ui {
@@ -75,6 +80,7 @@ struct Ui {
     tray_v4: bool,
     taskbar_created: u32,
     tray_retry_at: std::time::Instant,
+    last_tray_report: Option<(bool, bool)>,
     smoke: bool,
     settings_loaded: bool,
 }
@@ -252,6 +258,8 @@ impl Ui {
             c.log_level.clone(),
             c.log_max_size_mb.to_string(),
             c.log_max_files.to_string(),
+            c.event_probe_timeout_ms.to_string(),
+            c.fast_retry_budget_ms.to_string(),
         ];
         for (hwnd, value) in self.edits.iter().zip(values) {
             text(*hwnd, &value);
@@ -265,6 +273,9 @@ impl Ui {
             c.log_enabled,
             c.notify_failure,
             c.notify_success,
+            c.detection_mode == "hybrid",
+            c.usb_event_enabled,
+            c.hidpp_event_enabled,
         ];
         for (hwnd, value) in self.checks.iter().zip(flags) {
             check(*hwnd, value);
@@ -301,6 +312,11 @@ impl Ui {
         c.log_enabled = checked(self.checks[5]);
         c.notify_failure = checked(self.checks[6]);
         c.notify_success = checked(self.checks[7]);
+        c.detection_mode = if checked(self.checks[8]) { "hybrid" } else { "polling" }.into();
+        c.usb_event_enabled = checked(self.checks[9]);
+        c.hidpp_event_enabled = checked(self.checks[10]);
+        c.event_probe_timeout_ms = num(10)?;
+        c.fast_retry_budget_ms = num(11)?;
         c.validate()?;
         Ok(c)
     }
@@ -326,7 +342,7 @@ impl Ui {
             let desired = s.config.as_ref().and_then(|c| c.validate().ok());
             format!("{device}\r\nState: {:?}   Online: {}   Current / target: {:?} / {:?}\r\nUptime: {} s    Connected: {}    Last repair: {}\r\nSuccessful writes: {}   Failed writes: {}   Startup valid: {:?}\r\n{}",
                 s.monitor.phase,s.monitor.online,s.monitor.current,desired,now().saturating_sub(s.started),age(s.monitor.last_connection),age(s.monitor.last_repair),
-                s.monitor.successes,s.monitor.failed_writes,s.startup_ok,self.message)
+                s.monitor.successes,s.monitor.failed_writes,s.startup_ok,format_args!("{}\r\nTray: {} | {}", self.message, if self.has_tray { "registered (may be in overflow)" } else { "not registered" }, s.detection))
         } else {
             self.message.clone()
         };
@@ -353,9 +369,17 @@ impl Ui {
         let (ok, v4) = add_tray(&mut self.tray);
         self.has_tray = ok;
         self.tray_v4 = v4;
+        self.report_tray();
         self.tray_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(2);
         if !ok && unsafe { IsWindowVisible(self.hwnd) } == 0 {
             show(self.hwnd);
+        }
+    }
+    fn report_tray(&mut self) {
+        let status = (self.has_tray, self.tray_v4);
+        if self.last_tray_report != Some(status) {
+            self.last_tray_report = Some(status);
+            self.send(Command::TrayStatus { registered: status.0, version4: status.1 });
         }
     }
     fn tick(&mut self) {
@@ -365,6 +389,7 @@ impl Ui {
             }
             return;
         }
+        self.report_tray();
         if !self.has_tray && std::time::Instant::now() >= self.tray_retry_at {
             self.restore_tray();
         }
@@ -461,7 +486,7 @@ impl Ui {
             FIX => self.send(Command::Fix),
             PAUSE => self.send(Command::Pause),
             SAVE => match self.settings() {
-                Ok(c) => self.send(Command::Save(c)),
+                Ok(c) => self.send(Command::Save(Box::new(c))),
                 Err(e) => {
                     self.message = e;
                 }
@@ -476,7 +501,7 @@ impl Ui {
             STARTUP => {
                 if let Some(mut c) = self.config.clone() {
                     c.auto_start = !c.auto_start;
-                    self.send(Command::Save(c));
+                    self.send(Command::Save(Box::new(c)));
                 }
             }
             LOGS => {
@@ -672,7 +697,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             740,
-            705,
+            770,
             0,
             0,
             instance,
@@ -714,8 +739,8 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
         );
         let mut edits = Vec::new();
         for (i, field) in FIELDS.iter().enumerate() {
-            let col = (i / 5) as i32;
-            let row = (i % 5) as i32;
+            let col = (i / 6) as i32;
+            let row = (i % 6) as i32;
             let x = 15 + col * 350;
             let y = 278 + row * 31;
             label(hwnd, field, x, y + 4, 208, 22);
@@ -741,21 +766,21 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 title,
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 15 + col * 350,
-                443 + row * 30,
+                466 + row * 25,
                 330,
                 26,
                 300 + i as u16,
             ));
         }
-        button(hwnd, "Save settings", 15, 570, 150, SAVE);
-        button(hwnd, "Reset defaults", 175, 570, 150, RESET);
-        button(hwnd, "About", 335, 570, 100, ABOUT);
-        button(hwnd, "Exit", 585, 570, 120, EXIT);
+        button(hwnd, "Save settings", 15, 625, 150, SAVE);
+        button(hwnd, "Reset defaults", 175, 625, 150, RESET);
+        button(hwnd, "About", 335, 625, 100, ABOUT);
+        button(hwnd, "Exit", 585, 625, 120, EXIT);
         label(
             hwnd,
             "Normal close hides the panel. Exit stops HID monitoring. No network.",
             15,
-            612,
+            668,
             690,
             25,
         );
@@ -811,6 +836,7 @@ pub fn run(path: PathBuf, smoke: bool) -> Result<()> {
                 tray_v4,
                 taskbar_created,
                 tray_retry_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
+                last_tray_report: None,
                 smoke,
                 settings_loaded: false,
             })
